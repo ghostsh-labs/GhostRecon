@@ -164,6 +164,15 @@ class Network:
         self.scope.require_address(host, address)
         return address
 
+    def tls_certificate(self, host, address):
+        self.require_active(host)
+        self.scope.require_address(host, address)
+        self.mark_request()
+        with PinnedHTTPS(host, address) as connection:
+            connection.connect()
+            sock = connection.sock
+            return sock.getpeercert(), sock.getpeercert(binary_form=True), sock.version()
+
     def active(self, source, kind, host, record):
         if source not in ACTIVE or kind not in {"domain", "ip"} or (source == "dns" and kind != "domain"):
             raise ValueError("Active collection requires a compatible domain or IP seed")
@@ -174,27 +183,24 @@ class Network:
             return observation("dns.google", exchange, {"record_type": record, "answers": facts})
         address = self.address(host)
         if source == "tls":
-            self.mark_request()
-            with PinnedHTTPS(host, address) as connection:
-                connection.connect()
-                cert = connection.sock.getpeercert()
-                binary = connection.sock.getpeercert(binary_form=True)
-                facts = {"sans": [value for key, value in cert.get("subjectAltName", [])
-                                  if key in {"DNS", "IP Address"}][:100],
-                         "not_after": cert["notAfter"], "tls_version": connection.sock.version(),
-                         "certificate_sha256": digest(binary), "address": str(address)}
+            cert, binary, version = self.tls_certificate(host, address)
+            facts = {"sans": [value for key, value in cert.get("subjectAltName", [])
+                              if key in {"DNS", "IP Address"}][:100],
+                     "not_after": cert["notAfter"], "tls_version": version,
+                     "certificate_sha256": digest(binary), "address": str(address)}
             return clean_facts(facts), digest(binary), [], host
         exchange = self.request(host, address, "HEAD" if source == "headers" else "GET", METADATA.get(source, "/"))
         status, headers, body = exchange
-        allowed = {"apache", "nginx", "iis", "cloudflare", "caddy", "express", "kestrel", "envoy"}
-        headers_by_name = {key.lower(): value for key, value in headers}
-        technology = set()
-        for key in ("server", "x-powered-by"):
-            technology.update(word for word in allowed if word in headers_by_name.get(key, "").lower())
-        facts = {"http_status": status, "technologies": sorted(technology), "address": str(address)}
+        facts = {"http_status": status, "technologies": http_technologies(headers), "address": str(address)}
         if source in METADATA:
             facts.update({"metadata_path": METADATA[source], "response_bytes": len(body)})
         return observation(host, exchange, facts)
+
+
+def http_technologies(headers):
+    allowed = {"apache", "nginx", "iis", "cloudflare", "caddy", "express", "kestrel", "envoy"}
+    return sorted({word for key, value in headers if key.lower() in {"server", "x-powered-by"}
+                   for word in allowed if word in value.lower()})
 
 
 def dns_facts(record, answers):

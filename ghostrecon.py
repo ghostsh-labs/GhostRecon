@@ -4,16 +4,17 @@
 import argparse
 import http.client
 import json
+import random
 import re
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from harness import brief, reasoning
-from harness.collectors import github_leaks, ioc_enrich
+from harness import brief, ioc_export, reasoning
+from harness.collectors import active_probe, github_leaks, github_remote, ioc_enrich
 from harness.recon import ACTIVE, DNS_TYPES, MAX_BYTES, PASSIVE, Network, clean_facts
-from harness.scope import Scope, seed
+from harness.scope import Scope, endpoint, ip, seed
 from harness.secrets import credential_rows, digest, project_credentials, scrub
 from harness.state import STATES, Investigation, lock
 
@@ -24,6 +25,8 @@ FEEDS = ("passive_dns", "breach", "infrastructure", "organization")
 PASSIVE_KINDS = {source: info[2] for source, info in PASSIVE.items()} | {"ioc-enrich": {"domain", "ip"}}
 PLATFORMS = ("github", "gitlab", "gist", "local", "licensed_feed")
 QUESTIONS = {
+    "probe": "What does the approved HTTPS host publish at the standard public paths?",
+    "github-inventory": "What public repository and gist metadata does GitHub list for this account?",
     "ioc-enrich": "What historical InternetDB observations and routing registrations cover this IOC?",
     "ct": "Which names appear in certificate transparency records?",
     "archive": "Which hosts appear in the archive index?",
@@ -78,6 +81,17 @@ def register_parser():
                 command.add_argument("--source", required=True, choices=FEEDS)
     commands.add_parser("status", allow_abbrev=False)
     commands.add_parser("report", allow_abbrev=False)
+    export = commands.add_parser("export-iocs", allow_abbrev=False)
+    export.add_argument("--format", choices=("json", "csv"), default="json")
+    probe = commands.add_parser("probe", allow_abbrev=False)
+    probe.add_argument("--target", "--host", required=True)
+    probe.add_argument("--mode", choices=("passive", "active"), default="passive")
+    github = commands.add_parser("scan-github", allow_abbrev=False, help="inventory public account metadata")
+    account = github.add_mutually_exclusive_group(required=True)
+    account.add_argument("--org")
+    account.add_argument("--user")
+    github.add_argument("--include-forks", action="store_true")
+    github.add_argument("--max-repos", type=int, default=20)
     scan = commands.add_parser("scan-repo", allow_abbrev=False)
     scan.add_argument("--target", required=True)
     scan.add_argument("--checkout")
@@ -99,7 +113,7 @@ def read_stdin():
     return raw
 
 
-def rate_limit(directory):
+def rate_limit(directory, *, jitter=False):
     path = directory / ".last-request"
 
     def before_request():
@@ -108,7 +122,7 @@ def rate_limit(directory):
             wait = float(path.read_text(encoding="ascii")) + 1 - now
             if wait > 2:
                 raise ValueError("Host clock moved backwards during rate limiting")
-            time.sleep(max(0, wait))
+            time.sleep(max(0, wait) + (random.uniform(0.05, 0.25) if jitter else 0))
         path.write_text(str(time.time()), encoding="ascii")
 
     return before_request
@@ -244,11 +258,63 @@ def run(args, db, directory):
     return result
 
 
+def probe_host(args, db, directory):
+    if args.mode != "active":
+        raise ValueError("Probe requires explicit active mode")
+    host = endpoint(args.target)
+    if scrub(host) != host:
+        raise ValueError("Expected a non-credential host")
+    scope = Scope(args.scope or directory / "scope.json")
+    scope.require(host)
+    try:
+        ip(host)
+    except ValueError:
+        kind = "domain"
+    else:
+        kind = "ip"
+    edge = pivot(db, kind, host, "probe", "active")
+    network = Network(scope, args.mode, rate_limit(directory, jitter=True))
+    result = {"artifacts": [], "findings": []}
+    for facts, sha256, rows, platform in active_probe.collect(network, host):
+        recorded = observe(db, edge, platform, facts, sha256, rows)
+        observed_id = recorded["artifact"]
+        result["artifacts"].append(observed_id)
+        result["findings"].extend(recorded["findings"])
+        for url in active_probe.exposure_references(facts):
+            candidate = db.record("artifacts", {"pivot": edge, "confidence": "inferred",
+                                                "related": observed_id, "relationship": "published_endpoint_reference",
+                                                "facts": {"url_reference": url}})
+            result["findings"].append(db.finding(candidate, "exposed_service"))
+    db.save()
+    return result
+
+
+def github_inventory(args, db, directory):
+    account = args.org or args.user
+    if scrub(account) != account:
+        raise ValueError("Expected a non-credential account handle")
+    scope = Scope(args.scope or directory / "scope.json")
+    network = Network(scope, "passive", rate_limit(directory))
+    edge = pivot(db, "organization" if args.org else "github_user", account, "github-inventory", "passive")
+    records = [observe(db, edge, platform, facts, sha256)["artifact"]
+               for facts, sha256, _, platform in github_remote.collect(
+                   network, account, bool(args.org), args.include_forks, args.max_repos)]
+    db.save()
+    return {"artifacts": records}
+
+
 def execute(args, db, directory):
     if args.command == "status":
         return db.snapshot()
     if args.command == "run":
         return run(args, db, directory)
+    if args.command == "probe":
+        return probe_host(args, db, directory)
+    if args.command == "scan-github":
+        return github_inventory(args, db, directory)
+    if args.command == "export-iocs":
+        rows = ioc_export.build(db)
+        return ioc_export.encode_csv(rows) if args.format == "csv" else rows
     if args.command == "report":
         return brief.render(db.snapshot(), Scope(args.scope or directory / "scope.json"))
     if args.command == "scan-repo":

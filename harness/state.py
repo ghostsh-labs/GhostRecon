@@ -6,6 +6,7 @@ import os
 import tempfile
 import time
 from contextlib import contextmanager
+from datetime import datetime, timezone
 
 from .secrets import digest
 
@@ -84,7 +85,13 @@ class Investigation:
 
     def record(self, collection, row):
         uid = digest(encoded(row))
-        self.planner[collection][uid] = row
+        if collection == "artifacts" and row.get("confidence") == "confirmed":
+            # Keep content IDs and dates stable across repeated observations.
+            previous = self.planner[collection].get(uid)
+            if previous is None:
+                self.planner[collection][uid] = {**row, "first_seen": datetime.now(timezone.utc).isoformat()}
+        else:
+            self.planner[collection][uid] = row
         return uid
 
     def finding(self, artifact, category):
@@ -104,8 +111,6 @@ class Investigation:
             raise ValueError("Exposure confirmation requires a recorded observation")
         if escalate and status != "confirmed_exposure":
             raise ValueError("IR escalation requires confirmed exposure")
-        from datetime import datetime, timezone
-
         row["status"] = status
         row["ir_escalated"] = escalate
         row["history"].append({"status": status, "ir_escalated": escalate,

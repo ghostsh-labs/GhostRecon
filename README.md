@@ -49,4 +49,20 @@ The IOC collector records historical ports, names and tags from InternetDB and r
 
 **run** with a source alone collects one observation. **run** without a source runs one reasoning turn over the masked state. The default engine is Claude CLI, and **--engine codex** selects Codex. **--dry-run** outputs the context without calling the engine or a collector. Presets are **attack-surface**, **leak-hunt**, and **ioc-pivot**. A queue entry requires a separate **run --task TASK_ID** command. Active tasks require explicit active mode and current scope approval at proposal and execution.
 
-Run **python -m pytest** from the repository root and **go test ./...** from **ghost/**.
+## Web probe and SIEM export
+
+~~~powershell
+python .\ghostrecon.py probe --mode active --target www.example.org
+python .\ghostrecon.py scan-github --org example-org --max-repos 10
+python .\ghostrecon.py scan-github --user example-user --include-forks --max-repos 10
+python .\ghostrecon.py export-iocs --format json
+python .\ghostrecon.py export-iocs --format csv | Out-File -Encoding utf8 .\iocs.csv
+~~~
+
+**probe** requires an active allow-list match for the named host. The existing CNAME and address checks run before direct connections. The probe requires a public destination IP and uses verified TLS on port 443. It records the certificate, root page and standard robots, sitemap and security metadata. State stores the digest of each exchange. Published in-scope staging and API references are evidence of what the source document lists. Admin, debug and API-documentation references enter triage as unverified, with reachability unchecked.
+
+**scan-github** uses the unauthenticated public GitHub API to inventory repositories and, for a user account, public gists. Forks are omitted by default, and the limit applies separately to each inventory. Use **scan-repo** for credential scanning of an authorized local checkout. [GitHub repository API](https://docs.github.com/en/rest/repos/repos) · [GitHub gist API](https://docs.github.com/en/rest/gists/gists)
+
+**export-iocs** emits the same seven fields in JSON and CSV. Domains and subdomains use the **domain** type. Published URL references use **url_reference**, and successful HTTPS observations use **url**. Exposure rows carry their triage state. Infrastructure correlations marked inferred are excluded. **first_seen** records the UTC date GhostRecon first saved the observation. Historical records without a saved date export a blank field.
+
+Run **python -m pytest** from the repository root and **go test ./...** and **go vet ./...** from **ghost/**.
