@@ -46,10 +46,13 @@ def member(name, root):
     return name == root or name.endswith("." + root)
 
 
-def owner(value):
-    if isinstance(value, str) and value.lower().startswith("_dmarc."):
-        return "_dmarc." + domain(value[7:])
-    return domain(value)
+def name_or_none(value):
+    try:
+        if isinstance(value, str) and value.lower().startswith("_dmarc."):
+            return "_dmarc." + domain(value[7:])
+        return domain(value)
+    except ValueError:
+        return None
 
 
 def posture(raw, target, scope):
@@ -60,14 +63,15 @@ def posture(raw, target, scope):
     queries = data.get("queries", [])
     if not isinstance(negative, dict) or not isinstance(queries, list):
         raise ValueError("Invalid DNS evidence metadata")
-    failed = {domain(name) for name, result in negative.items() if result == "NXDOMAIN"}
+    failed = {name for value, result in negative.items()
+              if result == "NXDOMAIN" and (name := name_or_none(value)) is not None}
     verification, spf, mail, ns, aliases = set(), set(), set(), set(), set()
     triage = []
     dmarc_name = "_dmarc." + target
     has_dmarc = False
     for record in data["records"]:
-        name, kind, value = owner(record["name"]), record["type"].upper(), record["value"]
-        if not isinstance(value, str) or not member(name, target) or scope.excluded(name):
+        name, kind, value = name_or_none(record["name"]), record["type"].upper(), record["value"]
+        if not isinstance(value, str) or not name or not member(name, target) or scope.excluded(name):
             continue
         if kind == "TXT":
             txt = "".join(re.findall(r'"([^"]*)"', value)) if value.strip().startswith('"') else value
@@ -76,10 +80,9 @@ def posture(raw, target, scope):
                 verification.update(label for prefix, label in VERIFICATION.items() if text.startswith(prefix))
                 if text.startswith("v=spf1 "):
                     for item in re.findall(r"(?:^|\s)[+\-~?]?include:([^\s]+)", text):
-                        try:
-                            spf.add(domain(item))
-                        except ValueError:
-                            continue
+                        provider = name_or_none(item)
+                        if provider and not scope.excluded(provider):
+                            spf.add(provider)
             if name == dmarc_name and re.match(r"(?i)^v=dmarc1(?:\s*;|$)", txt):
                 has_dmarc = True
                 if re.search(r"(?i)(?:^|;)\s*p\s*=\s*none\s*(?:;|$)", txt):
@@ -102,8 +105,8 @@ def posture(raw, target, scope):
                 aliases.add((name, destination))
                 if destination in failed and any(destination.endswith("." + suffix) for suffix in SUFFIXES):
                     triage.append(("dangling_dns", {"host": name, "target": destination, "reason": "observed_nxdomain"}))
-    if not has_dmarc and any(
-        owner(item["name"]) == dmarc_name and item["type"].upper() == "TXT"
+    if not has_dmarc and not scope.excluded(dmarc_name) and any(
+        name_or_none(item["name"]) == dmarc_name and item["type"].upper() == "TXT"
         and item["status"] in ("NXDOMAIN", "NODATA") for item in queries
     ):
         triage.append(("weak_email_posture", {"host": target, "reason": "dmarc_absence_observed"}))

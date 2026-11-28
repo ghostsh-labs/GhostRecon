@@ -86,6 +86,7 @@ def test_passive_tenant_and_dns_posture(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(Network, "request", forbidden)
     monkeypatch.setattr(socket, "getaddrinfo", forbidden)
     records = {"records": [
+        {"name": "_acme-challenge.tenant.example.test", "type": "TXT", "value": "must-not-be-stored"},
         {"name": "tenant.example.test", "type": "TXT", "value": "MS=must-not-be-stored"},
         {"name": "tenant.example.test", "type": "TXT", "value": "v=spf1 include:spf.example.net -all"},
         {"name": "_dmarc.tenant.example.test", "type": "TXT", "value": "v=DMARC1; p=none; rua=mailto:r@example.test"},
@@ -110,6 +111,23 @@ def test_passive_tenant_and_dns_posture(tmp_path, monkeypatch, capsys):
     delta = output(capsys)
     assert len(delta["exposures"]["added"]) == 2
     assert delta["run_id"] == evidence["run_id"]
+
+
+def test_missing_dmarc_requires_included_negative_evidence(tmp_path, monkeypatch, capsys):
+    scope(tmp_path)
+    args = ("collect", "--tool", "tenant", "--target", "tenant.example.test", "--stdin")
+    negative = {"name": "_dmarc.tenant.example.test", "type": "TXT", "status": "NODATA"}
+    feed(monkeypatch, {"records": [], "queries": [{**negative, "status": "SERVFAIL"}]})
+    assert run(tmp_path, *args) == 0
+    assert output(capsys)["findings"] == []
+    feed(monkeypatch, {"records": [], "queries": [negative]})
+    assert run(tmp_path, *args) == 0
+    assert len(output(capsys)["findings"]) == 1
+    (tmp_path / "scope.json").write_text(
+        '{"investigation":"fixture","allow":[],"exclude":["*.tenant.example.test"]}')
+    feed(monkeypatch, {"records": [], "queries": [negative]})
+    assert run(tmp_path, *args) == 0
+    assert output(capsys)["findings"] == []
 
 
 def test_diff_reports_changed_evidence_and_clears_new_on_repeat(tmp_path, monkeypatch, capsys):
@@ -204,4 +222,12 @@ def test_stix_round_trip_confidence_and_cross_case_overlap(tmp_path, monkeypatch
     alerts = output(capsys)
     assert {row["indicator_value"] for row in alerts} == {"shared.example.test", "1.1.1.1", "AS13335"}
     saved = (tmp_path / "cases" / "surface" / "planner.json").read_text()
-    assert all(value not in saved for value in ("fixture-password", "fixture-secret", "hypothesis.example.test"))
+    assert "fixture-password" not in saved and "fixture-secret" not in saved
+    planner = json.loads(saved)
+    inferred, = result["inferred"]
+    linkage = planner["artifacts"][inferred]
+    assert linkage["confidence"] == "inferred"
+    assert linkage["related"] in result["artifacts"]
+    assert "sha256_of_evidence" not in linkage
+    seed_id = planner["pivots"][linkage["pivot"]]["seed"]
+    assert planner["seeds"][seed_id]["value"] == "hypothesis.example.test"

@@ -434,13 +434,19 @@ def hash_artifact(args, db):
 def import_stix(args, db):
     raw = read_local(args.path, 4 * MAX_BYTES)
     sha256 = digest(raw)
-    ids = []
-    for kind, value in stix.parse(raw):
+    observables, links = stix.parse(raw)
+    ids = {}
+    for kind, value in observables:
         edge = pivot(db, kind, value, "import-stix", "passive")
-        ids.append(observe(db, edge, "stix-2.1", {"indicators": [{"kind": kind, "value": value}]},
-                           sha256)["artifact"])
+        ids[kind, value] = observe(db, edge, "stix-2.1", {"indicators": [{"kind": kind, "value": value}]},
+                                   sha256)["artifact"]
+    inferred = []
+    for (kind, value), target in links:
+        edge = pivot(db, kind, value, "inferred", "passive")
+        inferred.append(db.record("artifacts", {"pivot": edge, "confidence": "inferred",
+                                               "relationship": "stix_related_to", "related": ids[target]}))
     db.save()
-    return {"artifacts": ids, "sha256_of_evidence": sha256}
+    return {"artifacts": list(ids.values()), "inferred": inferred, "sha256_of_evidence": sha256}
 
 
 def execute(args, db, directory):

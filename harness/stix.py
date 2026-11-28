@@ -117,6 +117,8 @@ def bundle(db):
             objects[source] = {"type": "note", "spec_version": "2.1", "id": source,
                                "created": date, "modified": date, "object_refs": [target],
                                "content": "Inferred correlation for " + scrub(candidate["value"])[:253]}
+            if candidate["kind"] in TYPES.values() and (pair := clean(candidate["kind"], candidate["value"])):
+                objects[source]["x_ghostrecon_subject"] = {"kind": pair[0], "value": pair[1]}
         rid = identifier("relationship", uid + target)
         objects[rid] = {"type": "relationship", "spec_version": "2.1", "id": rid,
                         "created": date, "modified": date, "relationship_type": "related-to",
@@ -141,7 +143,8 @@ def parse_object(row):
     if type_ == "indicator":
         if row.get("pattern_type") != "stix":
             return None
-        match = PATTERN.fullmatch(row.get("pattern", ""))
+        pattern = row.get("pattern")
+        match = PATTERN.fullmatch(pattern) if isinstance(pattern, str) else None
         if not match:
             return None
         type_, prop, quoted, number = match.groups()
@@ -171,13 +174,30 @@ def parse(raw):
             or not isinstance(data.get("objects"), list) or len(data["objects"]) > MAX_OBJECTS):
         raise ValueError("Expected a bounded STIX 2.1 bundle")
     by_id = {}
+    note_subjects = {}
+    links = []
     for row in data["objects"]:
         if not isinstance(row, dict) or not isinstance(row.get("type"), str):
             raise ValueError("Invalid STIX object")
         type_ = row["type"]
-        if row.get("spec_version", "2.1") == "2.1" and valid_id(row.get("id"), type_):
-            pair = parse_object(row)
-            if pair:
-                by_id[row["id"]] = pair
-    pairs = sorted(set(by_id.values()))
-    return pairs
+        uid = row.get("id")
+        if row.get("spec_version", "2.1") != "2.1" or not valid_id(uid, type_):
+            continue
+        if pair := parse_object(row):
+            by_id[uid] = pair
+        if type_ == "note":
+            subject = row.get("x_ghostrecon_subject")
+            if isinstance(subject, dict) and subject.get("kind") in TYPES.values():
+                if pair := clean(subject["kind"], subject.get("value")):
+                    note_subjects[uid] = pair
+        if type_ == "relationship" and row.get("relationship_type") == "related-to":
+            start, end = row.get("source_ref"), row.get("target_ref")
+            if isinstance(start, str) and isinstance(end, str):
+                links.append((start, end))
+    inferred = set()
+    for start, end in links:
+        source = note_subjects.get(start) or by_id.get(start)
+        target = by_id.get(end)
+        if source and target and source != target:
+            inferred.add((source, target))
+    return sorted(set(by_id.values())), sorted(inferred)
