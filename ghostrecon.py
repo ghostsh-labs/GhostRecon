@@ -21,7 +21,7 @@ from harness.state import STATES, Investigation, lock
 ROOT = Path(__file__).resolve().parent
 KINDS = ("domain", "organization", "asn", "ip", "email", "ioc")
 CATEGORIES = ("leaked_credential", "exposed_service", "dangling_dns", "shadow_it", "infrastructure_link",
-              "weak_email_posture")
+              "weak_email_posture", "exposed_storage")
 FEEDS = ("passive_dns", "breach", "infrastructure", "organization")
 PASSIVE_KINDS = {source: info[2] for source, info in PASSIVE.items()} | {"ioc-enrich": {"domain", "ip"}}
 PLATFORMS = ("github", "gitlab", "gist", "local", "licensed_feed")
@@ -371,9 +371,19 @@ def collect_adapter(args, db, directory):
     if args.stdin:
         if args.tool == "dnsx":
             raise ValueError("DNS collection uses the guarded resolver")
-        facts, sha256, rows, platform = kali_wrappers.import_evidence(args.tool, scope, value, read_stdin())
+        network = Network(scope, expected, rate_limit(directory, jitter=True)) if args.tool == "httpx" else None
+        facts, sha256, rows, platform = kali_wrappers.import_evidence(
+            args.tool, scope, value, read_stdin(), network=network)
         edge = pivot(db, kind, value, "import-" + args.tool, expected)
         result = observe(db, edge, platform, facts, sha256, rows)
+        if args.tool == "cloud_enum":
+            for asset in facts["cloud_assets"]:
+                if asset["access"] == "open" and asset["service"] != "azure_webapp":
+                    candidate = db.record("artifacts", {"pivot": edge, "confidence": "inferred",
+                                                        "related": result["artifact"],
+                                                        "relationship": "reported_open_storage",
+                                                        "facts": asset})
+                    result["findings"].append(db.finding(candidate, "exposed_storage"))
     elif args.tool in {"subfinder", "gau"}:
         source = {"subfinder": "ct", "gau": "archive"}[args.tool]
         settings = argparse.Namespace(mode=expected, source=source, kind=kind, record=None)

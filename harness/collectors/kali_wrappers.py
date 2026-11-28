@@ -7,12 +7,16 @@ import shutil
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
+from . import kali_imports
+from .kali_imports import record_stream
+from ..pivots import pivot_value
 from ..recon import clean_domain, clean_facts, dns_facts, json_response, observation
 from ..scope import domain, endpoint, ip
 from ..secrets import detect, digest, scrub
 
-BINARIES = ("subfinder", "amass", "theHarvester", "gau", "dnsx", "httpx", "nmap", "trufflehog")
-PASSIVE_TOOLS = ("subfinder", "gau", "harvester")
+BINARIES = ("subfinder", "amass", "theHarvester", "gau", "dnsx", "httpx", "httpx-toolkit", "nmap",
+            "trufflehog", "cloud_enum", "dnstwist")
+PASSIVE_TOOLS = ("subfinder", "gau", "harvester", "trufflehog", "amass", "cloud_enum", "dnstwist")
 ACTIVE_TOOLS = ("dnsx", "httpx", "nmap")
 PUBLIC_PATHS = {"/robots.txt", "/sitemap.xml", "/.well-known/security.txt", "/docs",
                 "/api-docs", "/openapi.json", "/swagger.json"}
@@ -21,12 +25,6 @@ MAX_NAMES = 500
 
 def availability():
     return {name: {"installed": shutil.which(name) is not None} for name in BINARIES}
-
-
-def record_stream(text):
-    if text.lstrip().startswith("["):
-        return json.loads(text)
-    return [json.loads(line) for line in text.splitlines() if line.strip()]
 
 
 def family(name, target):
@@ -107,14 +105,59 @@ def reviewed_ports(target, text):
                                        for proto, port in sorted(ports)[:100]]}
 
 
-def httpx_metadata(scope, target, text):
-    observations = []
+def certificate_metadata(tls, scope):
+    if not isinstance(tls, dict):
+        return {}
+    names = set()
+    for name in tls.get("subject_an") or ():
+        if not isinstance(name, str):
+            continue
+        if normalized := kali_imports.safe_name(name.removeprefix("*."), scope):
+            names.add(("*." if name.startswith("*.") else "") + normalized)
+        elif address := kali_imports.safe_ip(name, scope):
+            names.add(address)
+    result = {"sans": sorted(names)[:100]} if names else {}
+    hashes = tls.get("fingerprint_hash", {})
+    if isinstance(hashes, dict):
+        for key, length in (("sha256", 64), ("sha1", 40), ("md5", 32)):
+            raw = hashes.get(key)
+            if isinstance(raw, str):
+                normalized = raw.replace(":", "").lower()
+                if len(normalized) == length and re.fullmatch(r"[a-f0-9]+", normalized):
+                    result["certificate_" + key] = normalized
+    if sha256 := pivot_value("tls_spki_sha256", tls.get("spki_sha256")):
+        result["tls_spki_sha256"] = sha256
+    return result
+
+
+def verify_httpx_addresses(network, target, observed):
+    if not observed:
+        return
+    try:
+        ip(target)
+    except ValueError:
+        if network is None:
+            raise ValueError("Hostname imports require the guarded resolver")
+        resolved = set()
+        for version in sorted({address.version for address in observed}):
+            _, answers = network.dns(target, "A" if version == 4 else "AAAA", for_connection=True)
+            for value in answers:
+                address = ip(value)
+                public_address(network.scope, target, address)
+                resolved.add(address)
+        if not observed <= resolved:
+            raise ValueError("HTTP evidence address does not match scoped DNS")
+
+
+def httpx_metadata(scope, target, text, network, known):
+    observations, observed = [], set()
     for record in record_stream(text):
-        url = urlsplit(record["url"])
-        if (url.scheme != "https" or endpoint(url.hostname or "") != target or url.path not in ("", "/")
-                or url.username is not None or url.password is not None or url.port not in (None, 443)
-                or url.query or url.fragment):
-            raise ValueError("HTTP evidence must refer to the target HTTPS root")
+        for reference in (record["url"], record.get("final_url") or record["url"]):
+            url = urlsplit(reference)
+            if (url.scheme != "https" or endpoint(url.hostname or "") != target or url.path not in ("", "/")
+                    or url.username is not None or url.password is not None or url.port not in (None, 443)
+                    or url.query or url.fragment):
+                raise ValueError("HTTP evidence must refer to the target HTTPS root")
         if record.get("method", "GET") not in {"GET", "HEAD"}:
             raise ValueError("HTTP evidence must use GET or HEAD")
         address = ip(record.get("host_ip") or record["host"])
@@ -129,13 +172,28 @@ def httpx_metadata(scope, target, text):
         status = record["status_code"]
         if type(status) is not int or not 100 <= status <= 599:
             raise ValueError("Invalid HTTP status")
-        observations.append({"address": str(address), "http_status": status})
+        observed.add(address)
+        row = {"address": str(address), "http_status": status}
+        title = record.get("title")
+        if isinstance(title, str) and title:
+            row["title"] = " ".join(scrub(title, known).split())[:200]
+        tags = record.get("tech", [])
+        if isinstance(tags, list):
+            names = sorted({tag for tag in tags if isinstance(tag, str)
+                            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._:+/-]{0,63}", tag)})
+            if names:
+                row["technologies"] = names[:40]
+        row.update(certificate_metadata(record.get("tls"), scope))
+        observations.append(row)
+    verify_httpx_addresses(network, target, observed)
     return {"host": target, "observations": observations[:20]}
 
 
-def import_evidence(tool, scope, target, raw):
+def import_evidence(tool, scope, target, raw, *, network=None):
     """Project selected fields only. The evidence digest covers the original stream."""
     text = raw.decode("utf-8-sig")
+    rows = []
+    known = [value for _, value in detect(text)]
     if tool == "subfinder":
         facts = {"hostnames": approved_names(scope, target, (row.get("host") for row in record_stream(text)))}
     elif tool == "gau":
@@ -143,13 +201,20 @@ def import_evidence(tool, scope, target, raw):
     elif tool == "harvester":
         facts = harvester(scope, target, text)
     elif tool == "httpx":
-        facts = httpx_metadata(scope, target, text)
+        facts = httpx_metadata(scope, target, text, network, known)
     elif tool == "nmap":
         facts = reviewed_ports(target, text)
+    elif tool == "trufflehog":
+        facts, rows = kali_imports.trufflehog(text)
+    elif tool == "amass":
+        facts = kali_imports.amass(scope, target, text)
+    elif tool == "cloud_enum":
+        facts = kali_imports.cloud_enum(scope, text)
+    elif tool == "dnstwist":
+        facts = kali_imports.dnstwist(scope, target, text)
     else:
         raise ValueError("Unsupported import format")
-    known = [value for _, value in detect(text)]
-    return clean_facts(facts, known), digest(raw), [], tool
+    return clean_facts(facts, known), digest(raw), rows, tool
 
 
 def dns_observation(network, target):

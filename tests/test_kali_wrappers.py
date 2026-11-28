@@ -43,12 +43,12 @@ def artifact(case, capsys):
 
 def test_kali_check_uses_path_only(case, monkeypatch, capsys):
     monkeypatch.setattr(kali_wrappers.shutil, "which",
-                        lambda name: "/usr/bin/" + name if name in {"nmap", "theHarvester"} else None)
+                        lambda name: "/usr/bin/" + name if name in {"nmap", "theHarvester", "httpx-toolkit", "cloud_enum"} else None)
     monkeypatch.setattr(subprocess, "run", forbidden)
     assert run(case, "kali-check") == 0
     found = json.loads(capsys.readouterr().out)
     assert set(found) == set(kali_wrappers.BINARIES)
-    assert {name for name, status in found.items() if status["installed"]} == {"nmap", "theHarvester"}
+    assert {name for name, status in found.items() if status["installed"]} == {"nmap", "theHarvester", "httpx-toolkit", "cloud_enum"}
     assert not (case / ".lock").exists()
 
 
@@ -115,15 +115,19 @@ def test_harvester_projects_contact_count_only(case, monkeypatch, capsys):
 
 
 def test_httpx_import_validates_address_and_projects_status(case, monkeypatch, capsys):
-    monkeypatch.setattr(Network, "request", forbidden)
+    def dns(self, host, address, method, path):
+        assert host == "dns.google"
+        return 200, [], b'{"Status":0,"Answer":[{"type":1,"name":"www.example.test.","data":"1.1.1.1"}]}'
+
+    monkeypatch.setattr(Network, "request", dns)
     monkeypatch.setattr(subprocess, "run", forbidden)
     args = ("collect", "--tool", "httpx", "--mode", "active", "--target", "www.example.test", "--stdin")
     feed(monkeypatch, b'{"url":"https://www.example.test","host":"9.9.9.9","status_code":200}')
     assert run(case, *args) == 1
-    feed(monkeypatch, b'{"url":"https://www.example.test","host_ip":"1.1.1.1","status_code":200,"title":"ignored"}')
+    feed(monkeypatch, b'{"url":"https://www.example.test","host_ip":"1.1.1.1","status_code":200,"title":"Approved Site"}')
     assert run(case, *args) == 0
     assert artifact(case, capsys)["facts"] == {"host": "www.example.test",
-                                              "observations": [{"address": "1.1.1.1", "http_status": 200}]}
+                                              "observations": [{"address": "1.1.1.1", "http_status": 200, "title": "Approved Site"}]}
 
 
 def test_nmap_import_projects_only_open_services_for_requested_ip(case, monkeypatch, capsys):

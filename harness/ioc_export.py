@@ -7,7 +7,7 @@ import re
 from urllib.parse import urlsplit
 
 from .pivots import pivot_value
-from .scope import domain, ip, seed
+from .scope import cidr, domain, ip, seed
 from .secrets import scrub
 
 FIELDS = ("indicator_type", "indicator_value", "confidence_state", "source_collector",
@@ -22,6 +22,8 @@ def normalize(kind, value):
     if not isinstance(value, str) or scrub(value) != value or "[redacted]" in value:
         return None
     try:
+        if kind == "cidr":
+            return kind, cidr(value)
         if kind == "host":
             try:
                 return "ip", str(ip(value))
@@ -62,10 +64,14 @@ def indicators(source, facts):
     if source == "import-httpx":
         for value in facts.get("observations", []):
             yield "ip", value["address"], "Imported HTTPS observation"
+            if value.get("certificate_sha256"):
+                yield "tls_certificate_sha256", value["certificate_sha256"], "Imported certificate fingerprint"
+            if value.get("tls_spki_sha256"):
+                yield "tls_spki_sha256", value["tls_spki_sha256"], "Imported certificate key fingerprint"
     if source == "tls":
         yield from (("host", value, "Certificate SAN") for value in facts.get("sans", []))
     for item in facts.get("indicators", []):
-        if item["kind"] in {"domain", "ip", "asn", "ioc", "url", "url_reference", "tls_certificate_sha256"}:
+        if item["kind"] in {"domain", "ip", "asn", "ioc", "url", "url_reference", "tls_certificate_sha256", "cidr"}:
             yield item["kind"], item["value"], "Imported feed"
     record = facts.get("record_type")
     answers = facts.get("answers")

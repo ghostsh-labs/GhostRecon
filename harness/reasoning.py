@@ -17,6 +17,11 @@ PRESETS = {
     "ioc-pivot": ("Correlate a recorded incident indicator", "infra-pivot-cti"),
     "kali-passive": ("Review passive asset evidence", "kali-passive-enum"),
     "kali-active": ("Fingerprint a scope-approved HTTPS host", "kali-active-fingerprint"),
+    "passive-footprint-chain": ("Correlate historical footprint evidence", "passive-footprint-chain"),
+    "cloud-and-code-leaks": ("Review supplied cloud and repository exposure evidence", "cloud-and-code-leaks"),
+    "brand-and-domain-monitoring": ("Review reported lookalikes and DNS posture", "brand-and-domain-monitoring"),
+    "ioc-and-stix-correlation": ("Correlate observed indicators with case evidence", "ioc-and-stix-correlation"),
+    "active-surface-verification": ("Verify one approved HTTPS asset", "active-surface-verification"),
 }
 INTENTS = {"footprint", "ownership", "historical_resolution", "exposure_triage", "infrastructure_overlap"}
 RELATIONSHIPS = {"shared_infrastructure", "possible_ownership", "possible_alias"}

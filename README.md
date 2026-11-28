@@ -124,4 +124,27 @@ python .\ghostrecon.py import-stix .\campaign.json --case client-edge
 
 **export-iocs --format stix** builds deterministic STIX 2.1 bundles with supported observables, single-value indicators and inferred relationship objects. **import-stix** records supported observables and single-value indicators as claims observed in the supplied bundle, with the bundle's SHA-256 digest, and imports supported related-to links as inferred. STIX support covers domain names, IPv4 and IPv6 addresses, HTTP(S) URLs, certificate hashes and ASNs. Other pivot types remain in JSON/CSV and case overlaps. [STIX 2.1 specification](https://docs.oasis-open.org/cti/stix/v2.1/stix-v2.1.pdf)
 
+## Reviewed Kali captures
+
+From the GhostRecon directory on Kali, use these intake pipes with reports you have already reviewed. Choose the case before import or add **--case SLUG** to each command.
+
+~~~bash
+python3 ghostrecon.py kali-check
+cat reviewed-amass.txt | python3 ghostrecon.py collect --tool amass --target example.org --stdin
+cat reviewed-cloud.log | python3 ghostrecon.py collect --tool cloud_enum --target example.org --stdin
+cat reviewed-lookalikes.json | python3 ghostrecon.py collect --tool dnstwist --target example.org --stdin
+cat reviewed-httpx.jsonl | python3 ghostrecon.py collect --tool httpx --target www.example.org --mode active --stdin
+~~~
+
+For authorized local repository evidence, pipe TruffleHog directly into intake so raw matches stay in the pipe. GhostRecon masks **Raw** and **RawV2** values before storing previews and provenance. The adapter rejects rows marked verified. [TruffleHog JSON format](https://github.com/trufflesecurity/trufflehog/blob/main/README.md)
+
+~~~bash
+trufflehog --no-verification --no-update --json git "file://$APPROVED_CHECKOUT" |
+  python3 ghostrecon.py collect --tool trufflehog --target example.org --stdin
+~~~
+
+Amass accepts passive graph lines and JSONL. Cloud imports keep report-level storage and web-app metadata, and reported open storage enters triage as **unverified**. DNSTwist imports retain registered-domain observations and match IPs and MX hosts across cases. HTTPX hostname imports check the current CNAME chain and reported IP against scoped DNS. GhostRecon's **probe** handles live HTTPS collection. **kali-check** reports both executable names, **httpx** and **httpx-toolkit**. [Cloud report output](https://github.com/initstring/cloud_enum/blob/master/enum_tools/utils.py) · [DNSTwist field names](https://github.com/elceef/dnstwist/blob/master/webapp/webapp.html) · [HTTPX output schema](https://pkg.go.dev/github.com/projectdiscovery/httpx/runner#Result)
+
+Use **run --preset NAME --dry-run** to preview a playbook and its bounded evidence context. The five preset names are **passive-footprint-chain**, **cloud-and-code-leaks**, **brand-and-domain-monitoring**, **ioc-and-stix-correlation**, and **active-surface-verification**. The planner ceiling remains 24 KiB.
+
 Run **python -m pytest** from the repository root and **go test ./...** and **go vet ./...** from **ghost/**. The browser integration test uses Playwright Chromium when installed.

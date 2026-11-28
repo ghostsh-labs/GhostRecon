@@ -16,6 +16,13 @@ def ip(value):
     return address
 
 
+def cidr(value):
+    network = ipaddress.ip_network(value, strict=False)
+    if network.version == 6 and network.prefixlen >= 96 and network.network_address.ipv4_mapped:
+        return str(ipaddress.ip_network(f"{network.network_address.ipv4_mapped}/{network.prefixlen - 96}"))
+    return str(network)
+
+
 def domain(value):
     if not isinstance(value, str):
         raise ValueError("Expected a domain name")

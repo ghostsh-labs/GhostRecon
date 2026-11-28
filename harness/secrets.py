@@ -67,8 +67,8 @@ def credential_rows(text, gitleaks=None):
     return rows
 
 
-def project_credentials(rows, platform, locator, supplied=None):
-    all_values = [value for _, value, _ in rows]
+def project_credentials(rows, platform, locator, supplied=None, *, known=()):
+    all_values = [value for _, value, _ in rows] + list(known)
     for kind, value, item in rows:
         item = {**(supplied or {}), **item}
         fields = {}

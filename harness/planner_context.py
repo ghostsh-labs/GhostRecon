@@ -29,7 +29,7 @@ def summaries(source, facts):
     by_kind = {}
     for kind, value, _ in indicators(source, facts):
         item = normalize(kind, value)
-        if item is None or item[0] not in {"domain", "ip", "asn", "tls_certificate_sha256"}:
+        if item is None or item[0] not in {"domain", "ip", "asn", "cidr", "tls_certificate_sha256", "tls_spki_sha256"}:
             continue
         by_kind.setdefault(item[0], set()).add(item[1])
     return {kind: {"count": len(values), "sample": sorted(values)[:MAX_EXAMPLES]}

@@ -2,7 +2,6 @@
 """Index schema-validated, non-secret indicators from confirmed case evidence."""
 
 from collections import defaultdict
-import ipaddress
 import re
 from urllib.parse import urlsplit
 
@@ -19,19 +18,11 @@ def canonical(kind, value):
         return normalize(kind, value)
     if not isinstance(value, str) or scrub(value) != value or "[redacted]" in value:
         return None
-    if kind == "cidr":
-        try:
-            value = ipaddress.ip_network(value, strict=False)
-        except ValueError:
-            return None
-        if value.version == 6 and value.prefixlen >= 96 and value.network_address.ipv4_mapped:
-            value = ipaddress.ip_network(f"{value.network_address.ipv4_mapped}/{value.prefixlen - 96}")
-        return kind, str(value)
     if kind in {"repository", "organization"}:
         value = value.lower()
         pattern = f"github:{OWNER}/{REPO}" if kind == "repository" else f"github:{OWNER}"
         return (kind, value) if re.fullmatch(pattern, value) else None
-    if kind in {"host", "ip", "domain", "asn", "tls_certificate_sha256"}:
+    if kind in {"host", "ip", "domain", "asn", "cidr"}:
         return normalize(kind, value)
     return None
 
