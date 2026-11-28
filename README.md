@@ -65,4 +65,25 @@ python .\ghostrecon.py export-iocs --format csv | Out-File -Encoding utf8 .\iocs
 
 **export-iocs** emits the same seven fields in JSON and CSV. Domains and subdomains use the **domain** type. Published URL references use **url_reference**, and successful HTTPS observations use **url**. Exposure rows carry their triage state. Infrastructure correlations marked inferred are excluded. **first_seen** records the UTC date GhostRecon first saved the observation. Historical records without a saved date export a blank field.
 
+## Kali tool availability and evidence adapters
+
+~~~powershell
+python .\ghostrecon.py kali-check
+python .\ghostrecon.py collect --tool subfinder --target example.org
+python .\ghostrecon.py collect --tool gau --target example.org
+python .\ghostrecon.py collect --mode active --tool dnsx --target www.example.org
+python .\ghostrecon.py collect --mode active --tool httpx --target www.example.org
+Get-Content -Raw .\reviewed-subfinder.jsonl | python .\ghostrecon.py collect --tool subfinder --target example.org --stdin
+Get-Content -Raw .\reviewed-gau.txt | python .\ghostrecon.py collect --tool gau --target example.org --stdin
+Get-Content -Raw .\reviewed-harvester.jsonl | python .\ghostrecon.py collect --tool harvester --target example.org --stdin
+Get-Content -Raw .\reviewed-nmap.xml | python .\ghostrecon.py collect --mode active --tool nmap --target APPROVED_PUBLIC_IP --stdin
+python .\ghostrecon.py run --preset kali-passive --dry-run
+~~~
+
+**kali-check** reports which optional executables are on PATH. Live **collect** actions use GhostRecon's CT, archive, scoped DNS and pinned HTTPS clients. **--stdin** accepts reviewed Subfinder JSONL, gau URL lists, theHarvester JSON or JSONL, HTTPX JSONL, and single-host Nmap XML. HTTPX and Nmap imports also require explicit active mode and a matching case scope. [theHarvester report formats](https://github.com/laramies/theHarvester/wiki/Results-and-Local-Data) · [Nmap XML fields](https://nmap.org/book/output-formats-xml-output.html)
+
+Imports retain bounded, typed fields with a SHA-256 digest of the input. The gau adapter retains only standard public documentation and metadata paths. TheHarvester imports retain hostnames and a contact count. **collect** makes no model calls.
+
+The planner receives count deltas since the last successful turn and up to eight confirmed artifacts, capped at two per collector with three normalized examples per indicator type. It retains the graph IDs needed for patch proposals. The **kali-passive** and **kali-active** presets load the corresponding playbooks. The model request ceiling is 24 KiB.
+
 Run **python -m pytest** from the repository root and **go test ./...** and **go vet ./...** from **ghost/**.

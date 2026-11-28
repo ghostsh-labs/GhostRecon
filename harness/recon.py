@@ -131,19 +131,27 @@ class Network:
             raise ValueError("DNS provider returned an error")
         rows = data.get("Answer", [])
         if for_connection:
-            owner = host
-            visited = set()
-            aliases = {domain(row["name"]): domain(row["data"])
-                       for row in rows if row["type"] == DNS_TYPES["CNAME"]}
-            while owner in aliases:
-                if owner in visited:
-                    raise ValueError("DNS alias cycle")
-                visited.add(owner)
-                owner = aliases[owner]
-                self.require_active(owner)
-            rows = [row for row in rows if domain(row["name"]) == owner]
+            chain = self.scoped_cname_chain(host, rows)
+            rows = [row for row in rows if domain(row["name"]) == chain[-1]]
         answers = [row["data"] for row in rows if row["type"] == DNS_TYPES[record]]
         return exchange, answers[:30]
+
+    def scoped_cname_chain(self, host, rows):
+        self.require_active(host)
+        aliases = {}
+        for row in rows:
+            if row["type"] == DNS_TYPES["CNAME"]:
+                owner, destination = domain(row["name"]), domain(row["data"])
+                if aliases.setdefault(owner, destination) != destination:
+                    raise ValueError("Conflicting DNS aliases")
+        chain = [host]
+        while chain[-1] in aliases:
+            destination = aliases[chain[-1]]
+            if destination in chain:
+                raise ValueError("DNS alias cycle")
+            self.require_active(destination)
+            chain.append(destination)
+        return chain
 
     def require_active(self, host):
         if self.mode != "active":

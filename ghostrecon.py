@@ -11,8 +11,8 @@ import sys
 import time
 from pathlib import Path
 
-from harness import brief, ioc_export, reasoning
-from harness.collectors import active_probe, github_leaks, github_remote, ioc_enrich
+from harness import brief, ioc_export, planner_context, reasoning
+from harness.collectors import active_probe, github_leaks, github_remote, ioc_enrich, kali_wrappers
 from harness.recon import ACTIVE, DNS_TYPES, MAX_BYTES, PASSIVE, Network, clean_facts
 from harness.scope import Scope, endpoint, ip, seed
 from harness.secrets import credential_rows, digest, project_credentials, scrub
@@ -25,6 +25,8 @@ FEEDS = ("passive_dns", "breach", "infrastructure", "organization")
 PASSIVE_KINDS = {source: info[2] for source, info in PASSIVE.items()} | {"ioc-enrich": {"domain", "ip"}}
 PLATFORMS = ("github", "gitlab", "gist", "local", "licensed_feed")
 QUESTIONS = {
+    **{f"import-{name}": f"What does the operator-supplied {name} evidence record?"
+       for name in (*kali_wrappers.PASSIVE_TOOLS, "httpx", "nmap")},
     "probe": "What does the approved HTTPS host publish at the standard public paths?",
     "github-inventory": "What public repository and gist metadata does GitHub list for this account?",
     "ioc-enrich": "What historical InternetDB observations and routing registrations cover this IOC?",
@@ -80,6 +82,12 @@ def register_parser():
             else:
                 command.add_argument("--source", required=True, choices=FEEDS)
     commands.add_parser("status", allow_abbrev=False)
+    commands.add_parser("kali-check", allow_abbrev=False, help="check optional tool names on PATH")
+    adapter = commands.add_parser("collect", allow_abbrev=False, help="collect or import evidence without a model")
+    adapter.add_argument("--tool", choices=(*kali_wrappers.PASSIVE_TOOLS, *kali_wrappers.ACTIVE_TOOLS), required=True)
+    adapter.add_argument("--target", required=True)
+    adapter.add_argument("--mode", choices=("passive", "active"), default="passive")
+    adapter.add_argument("--stdin", action="store_true", help="import a reviewed tool output stream")
     commands.add_parser("report", allow_abbrev=False)
     export = commands.add_parser("export-iocs", allow_abbrev=False)
     export.add_argument("--format", choices=("json", "csv"), default="json")
@@ -235,12 +243,13 @@ def run(args, db, directory):
 
     if args.source:
         validate(args.mode, args.source, args.kind, value)
+    focus = None
     if planning and value:
         if args.kind in {"domain", "ip"} and scope.excluded(value):
             raise ValueError("Seed is excluded by investigation scope")
         if args.mode == "active":
             scope.require(value)
-        db.record("seeds", {"kind": args.kind, "value": scrub(value)})
+        focus = db.record("seeds", {"kind": args.kind, "value": scrub(value)})
 
     result = {}
     if args.source and not args.dry_run:
@@ -250,10 +259,11 @@ def run(args, db, directory):
     if args.task:
         task["status"] = "completed"
     if planning:
-        snapshot = reasoning.context(db, ROOT, args.mode, PASSIVE_KINDS, ACTIVE, args.preset)
+        snapshot = reasoning.context(db, ROOT, args.mode, PASSIVE_KINDS, ACTIVE, args.preset, focus)
         if args.dry_run:
             return {"dry_run": True, "collection_source": args.source, "context": snapshot}
         result.update(reasoning.apply(db, reasoning.invoke(args.engine or "claude", snapshot), validate))
+        db.planner["reasoning_checkpoint"] = planner_context.counts(db)
     db.save()
     return result
 
@@ -303,11 +313,57 @@ def github_inventory(args, db, directory):
     return {"artifacts": records}
 
 
+def collect_adapter(args, db, directory):
+    expected = "active" if args.tool in kali_wrappers.ACTIVE_TOOLS else "passive"
+    if args.mode != expected:
+        raise ValueError("Collection mode does not match the tool")
+    scope = Scope(args.scope or directory / "scope.json")
+    kind = "ip" if args.tool == "nmap" else "domain"
+    value = endpoint(args.target) if args.tool == "httpx" else seed(kind, args.target)
+    if args.tool == "httpx":
+        try:
+            ip(value)
+        except ValueError:
+            pass
+        else:
+            kind = "ip"
+    if scrub(value) != value or scope.excluded(value):
+        raise ValueError("Invalid or excluded collection target")
+    if expected == "active":
+        scope.require(value)
+        if args.tool == "nmap":
+            kali_wrappers.public_address(scope, value, ip(value))
+
+    if args.stdin:
+        if args.tool == "dnsx":
+            raise ValueError("DNS collection uses the guarded resolver")
+        facts, sha256, rows, platform = kali_wrappers.import_evidence(args.tool, scope, value, read_stdin())
+        edge = pivot(db, kind, value, "import-" + args.tool, expected)
+        result = observe(db, edge, platform, facts, sha256, rows)
+    elif args.tool in {"subfinder", "gau"}:
+        source = {"subfinder": "ct", "gau": "archive"}[args.tool]
+        settings = argparse.Namespace(mode=expected, source=source, kind=kind, record=None)
+        result = collect(settings, db, directory, scope, value)
+    elif args.tool == "dnsx":
+        network = Network(scope, expected, rate_limit(directory, jitter=True))
+        facts, sha256, rows, platform = kali_wrappers.dns_observation(network, value)
+        edge = pivot(db, kind, value, "dns", expected)
+        result = observe(db, edge, platform, facts, sha256, rows)
+    elif args.tool == "httpx":
+        return probe_host(args, db, directory)
+    else:
+        raise ValueError("This tool accepts existing evidence through --stdin")
+    db.save()
+    return result
+
+
 def execute(args, db, directory):
     if args.command == "status":
         return db.snapshot()
     if args.command == "run":
         return run(args, db, directory)
+    if args.command == "collect":
+        return collect_adapter(args, db, directory)
     if args.command == "probe":
         return probe_host(args, db, directory)
     if args.command == "scan-github":
@@ -355,6 +411,9 @@ def execute(args, db, directory):
 
 def main(argv=None):
     args = register_parser().parse_args(argv)
+    if args.command == "kali-check":
+        print(json.dumps(kali_wrappers.availability()))
+        return 0
     directory = args.state_dir.resolve()
     try:
         with lock(directory):

@@ -27,7 +27,8 @@ def normalize(kind, value):
             return (kind, value) if HASH.fullmatch(value) else None
         if kind in {"url", "url_reference"}:
             url = urlsplit(value)
-            if (url.scheme == "https" and url.hostname and url.username is None and url.password is None
+            if (url.scheme in ({"http", "https"} if kind == "url_reference" else {"https"})
+                    and url.hostname and url.username is None and url.password is None
                     and not url.query and not url.fragment and url.port in (None, 443)
                     and re.fullmatch(r"/[A-Za-z0-9_./-]{0,240}", url.path)):
                 normalize_host = normalize("host", url.hostname)
@@ -55,6 +56,9 @@ def indicators(source, facts):
                               ("url_references", "url_reference", "Published reference with unverified reachability")):
         for value in facts.get(key, []):
             yield kind, value, notes
+    if source == "import-httpx":
+        for value in facts.get("observations", []):
+            yield "ip", value["address"], "Imported HTTPS observation"
     if source == "tls":
         yield from (("host", value, "Certificate SAN") for value in facts.get("sans", []))
     for item in facts.get("indicators", []):

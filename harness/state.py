@@ -12,8 +12,9 @@ from .secrets import digest
 
 
 STATES = ("unverified", "confirmed_exposure", "remediated", "false_positive")
-PLANNER = {"version": 1, "seeds": {}, "pivots": {}, "artifacts": {}, "objectives": {}, "intent_updates": {}, "tasks": {}}
-OPTIONAL_PLANNER = {"objectives", "intent_updates", "tasks"}
+PLANNER = {"version": 1, "seeds": {}, "pivots": {}, "artifacts": {}, "objectives": {}, "intent_updates": {}, "tasks": {},
+           "reasoning_checkpoint": {}}
+OPTIONAL_PLANNER = {"objectives", "intent_updates", "tasks", "reasoning_checkpoint"}
 FINDINGS = {"version": 1, "findings": {}}
 
 

@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import tempfile
 
-from .recon import clean_facts
+from . import planner_context
 from .secrets import digest
 from .state import encoded
 
@@ -15,14 +15,17 @@ PRESETS = {
     "attack-surface": ("Map the recorded public footprint", "corp-footprint-passive"),
     "leak-hunt": ("Triage evidence from authorized source material", "github-secret-recon"),
     "ioc-pivot": ("Correlate a recorded incident indicator", "infra-pivot-cti"),
+    "kali-passive": ("Review passive asset evidence", "kali-passive-enum"),
+    "kali-active": ("Fingerprint a scope-approved HTTPS host", "kali-active-fingerprint"),
 }
 INTENTS = {"footprint", "ownership", "historical_resolution", "exposure_triage", "infrastructure_overlap"}
 RELATIONSHIPS = {"shared_infrastructure", "possible_ownership", "possible_alias"}
 START = "<<<GHOSTRECON_STATE_PATCH>>>"
 END = "<<<END>>>"
+TURN_BYTES = 24 * 1024
 
 
-def context(db, root, mode, passive, active, preset=None):
+def context(db, root, mode, passive, active, preset=None, focus=None):
     playbook = None
     if preset:
         objective, skill = PRESETS[preset]
@@ -35,7 +38,7 @@ def context(db, root, mode, passive, active, preset=None):
         "intents": sorted(INTENTS),
         "relationships": sorted(RELATIONSHIPS),
         "playbook": playbook,
-        "state": clean_facts(db.snapshot()),
+        "state": planner_context.project(db, focus),
     }
 
 
@@ -53,7 +56,7 @@ def invoke(engine, snapshot):
                    "-c", 'approval_policy="never"', "-c", 'web_search="disabled"',
                    "-c", "mcp_servers={}", "-"]
     payload = json.dumps(snapshot, ensure_ascii=True).encode("ascii")
-    if len(payload) > 512 * 1024:
+    if len(payload) > TURN_BYTES:
         raise ValueError("Reasoning context exceeds the turn limit")
     with tempfile.TemporaryDirectory(prefix="ghostrecon-turn-") as cwd:
         result = subprocess.run([executable, *options], cwd=cwd, input=payload, stdout=subprocess.PIPE,
