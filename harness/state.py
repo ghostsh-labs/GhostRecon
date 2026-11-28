@@ -75,9 +75,10 @@ def lock(directory):
 
 
 class Investigation:
-    def __init__(self, directory):
+    def __init__(self, directory, *, named=False):
         self.planner_path = directory / "planner.json"
-        self.findings_path = directory / "findings.json"
+        self.findings_path = directory / ("exposures.json" if named else "findings.json")
+        self.changed = False
         self.planner = load(self.planner_path, PLANNER)
         self.findings = load(self.findings_path, FINDINGS)
 
@@ -117,8 +118,10 @@ class Investigation:
         row["history"].append({"status": status, "ir_escalated": escalate,
                                "at": datetime.now(timezone.utc).isoformat()})
         save(self.findings_path, self.findings)
+        self.changed = True
 
     def save(self):
         # Publish evidence first so a failed second replace cannot leave dangling findings.
         save(self.planner_path, self.planner)
         save(self.findings_path, self.findings)
+        self.changed = True

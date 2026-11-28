@@ -11,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-from harness import brief, ioc_export, planner_context, reasoning
+from harness import brief, cases, ioc_export, overlaps, planner_context, reasoning
 from harness.collectors import active_probe, github_leaks, github_remote, ioc_enrich, kali_wrappers
 from harness.recon import ACTIVE, DNS_TYPES, MAX_BYTES, PASSIVE, Network, clean_facts
 from harness.scope import Scope, endpoint, ip, seed
@@ -55,6 +55,8 @@ def register_parser():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--state-dir", type=Path, default=ROOT / "state")
     parser.add_argument("--scope", type=Path)
+    parser.add_argument("--cases-dir", type=Path)
+    parser.add_argument("--case", dest="case_slug")
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("run", "ingest-secrets", "ingest-intel", "infer"):
         command = commands.add_parser(name, allow_abbrev=False)
@@ -82,6 +84,21 @@ def register_parser():
             else:
                 command.add_argument("--source", required=True, choices=FEEDS)
     commands.add_parser("status", allow_abbrev=False)
+    commands.add_parser("workspace", allow_abbrev=False)
+    commands.add_parser("case-index", allow_abbrev=False)
+    commands.add_parser("layout", allow_abbrev=False)
+    commands.add_parser("overlaps", allow_abbrev=False)
+    case = commands.add_parser("case", allow_abbrev=False)
+    actions = case.add_subparsers(dest="case_command", required=True)
+    create = actions.add_parser("create", allow_abbrev=False)
+    create.add_argument("slug")
+    create.add_argument("--type", dest="case_type", choices=cases.TYPES, required=True)
+    create.add_argument("--title", default="")
+    create.add_argument("--description", default="")
+    create.add_argument("--tag", action="append", default=[])
+    actions.add_parser("list", allow_abbrev=False)
+    use = actions.add_parser("use", allow_abbrev=False)
+    use.add_argument("slug")
     commands.add_parser("kali-check", allow_abbrev=False, help="check optional tool names on PATH")
     adapter = commands.add_parser("collect", allow_abbrev=False, help="collect or import evidence without a model")
     adapter.add_argument("--tool", choices=(*kali_wrappers.PASSIVE_TOOLS, *kali_wrappers.ACTIVE_TOOLS), required=True)
@@ -111,6 +128,10 @@ def register_parser():
     triage.add_argument("finding")
     triage.add_argument("status", choices=STATES)
     triage.add_argument("--escalate", action="store_true")
+    for command in ("collect", "scan-repo", "scan-github", "probe", "run", "report", "export-iocs",
+                    "ingest-secrets", "ingest-intel", "infer", "status", "workspace", "layout", "overlaps",
+                    "finding", "triage", "plan"):
+        commands.choices[command].add_argument("--case", dest="case_slug", default=argparse.SUPPRESS)
     return parser
 
 
@@ -409,15 +430,57 @@ def execute(args, db, directory):
     return result
 
 
+def dispatch(args):
+    base = args.state_dir.resolve()
+    default_cases = ROOT / "cases" if base == ROOT / "state" else base / "cases"
+    catalog = cases.Catalog(base, (args.cases_dir or default_cases).resolve())
+    if args.command == "case":
+        with lock(base):
+            if args.case_command == "create":
+                return catalog.create(args.slug, args.case_type, args.title, args.description, args.tag)
+            if args.case_command == "use":
+                return catalog.use(args.slug)
+            return catalog.list()
+    if args.command in {"case-index", "overlaps"}:
+        with lock(base):
+            if args.command == "case-index":
+                return overlaps.build_index(catalog)
+            slug = args.case_slug or catalog.active()
+            if slug and slug != "legacy":
+                catalog.directory(slug)
+            return [row for row in overlaps.refresh(catalog) if not slug or slug in {row["left_case"], row["right_case"]}]
+
+    slug = args.case_slug or catalog.active()
+    named = bool(slug and slug != "legacy")
+    if named and args.scope:
+        raise ValueError("Named cases use their own scope file")
+    directory = catalog.directory(slug) if named else base
+    with lock(directory):
+        db = Investigation(directory, named=named)
+        if args.command == "workspace":
+            return {**db.snapshot(), "case_slug": slug if named else "legacy",
+                    "layout": cases.read(directory / "layout.json", {})}
+        if args.command == "layout":
+            layout = catalog.layout(directory, json.loads(read_stdin()))
+            if named:
+                catalog.touch(slug)
+            return layout
+        result = execute(args, db, directory)
+        if named and db.changed:
+            catalog.touch(slug)
+    if named and db.changed:
+        with lock(base):
+            overlaps.refresh(catalog)
+    return result
+
+
 def main(argv=None):
     args = register_parser().parse_args(argv)
     if args.command == "kali-check":
         print(json.dumps(kali_wrappers.availability()))
         return 0
-    directory = args.state_dir.resolve()
     try:
-        with lock(directory):
-            result = execute(args, Investigation(directory), directory)
+        result = dispatch(args)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError,
             RecursionError, http.client.HTTPException, subprocess.SubprocessError):
         # Provider errors, decoder fragments and local paths may contain sensitive evidence.

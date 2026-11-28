@@ -9,18 +9,28 @@
   <script type="module" src="/ui/workspace.js"></script>
 </head>
 <body>
-  <header class="shell top">
-    <div><p class="product">Investigation workspace</p><h1>GhostRecon</h1></div>
-    <button id="refresh" type="button">Refresh state</button>
+  <header class="top">
+    <div class="shell masthead">
+      <div class="identity"><span class="brand-symbol" aria-hidden="true"><i></i></span><h1>Ghost<span>Recon</span></h1></div>
+      <div class="case-controls">
+        <label for="case-select">Investigation</label>
+        <select id="case-select"><option value="legacy">Single workspace</option></select>
+        <button id="new-case" class="primary" type="button">New case</button>
+      </div>
+    </div>
   </header>
   <main class="shell">
-    <section class="panel">
-      <h2>Run a pivot</h2>
+    <section class="case-heading">
+      <div><p class="case-type" id="case-type">Investigation workspace</p><h2 id="case-title">Single workspace</h2><p id="case-description" hidden></p></div>
+      <button id="refresh" type="button">Refresh</button>
+    </section>
+    <section class="panel run-panel" aria-labelledby="run-heading">
+      <h3 id="run-heading">Run a pivot</h3>
       <form id="run">
         <label>Mode<select name="mode"><option value="passive">Passive</option><option value="active">Active</option></select></label>
         <label>Source<select name="source"></select></label>
         <label>Seed type<select name="kind"></select></label>
-        <label>Seed<input name="seed" required maxlength="253" placeholder="example.org"></label>
+        <label class="seed-input">Seed<input name="seed" required maxlength="253" placeholder="example.org"></label>
         <label id="record" hidden>DNS record<select name="record"><option>A</option><option>AAAA</option><option>CNAME</option><option>MX</option><option>TXT</option><option>NS</option></select></label>
         <label id="consent" hidden class="consent"><input type="checkbox" name="consent"> I authorize read-only requests in the configured scope.</label>
         <button class="primary" type="submit">Run pivot</button>
@@ -28,9 +38,32 @@
       <p id="status" role="status" aria-live="polite"></p>
     </section>
     <div class="columns">
-      <section class="panel"><h2>Intelligence graph</h2><div id="graph"></div></section>
-      <section class="panel"><h2>Exposure triage</h2><div id="findings"></div></section>
+      <section class="panel graph-panel" aria-labelledby="graph-heading">
+        <header class="panel-top">
+          <div><h3 id="graph-heading">Intelligence graph</h3><p id="graph-summary"></p></div>
+          <div class="toolbar"><button id="fit" type="button">Fit</button><button id="reset-layout" type="button">Reset layout</button></div>
+        </header>
+        <div id="graph" class="graph" aria-label="Investigation flow canvas"></div>
+        <footer class="graph-footer"><span>Drag to move or pan · Scroll to zoom</span><output id="graph-zoom" aria-label="Zoom level">100%</output></footer>
+      </section>
+      <aside class="sidebar">
+        <section class="panel side-panel" aria-labelledby="inspector-heading"><header class="side-header"><h3 id="inspector-heading">Evidence inspector</h3></header><div id="inspector" class="inspector"></div></section>
+        <section class="panel side-panel" aria-labelledby="overlap-heading"><header class="side-header"><h3 id="overlap-heading">Overlaps / Correlations</h3><span id="overlap-count" class="counter">0</span></header><div id="overlaps"></div></section>
+        <section class="panel side-panel" aria-labelledby="exposure-heading"><header class="side-header"><h3 id="exposure-heading">Exposure triage</h3></header><div id="findings"></div></section>
+      </aside>
     </div>
   </main>
+  <dialog id="case-dialog">
+    <form id="case-create" class="case-form">
+      <h2>New investigation</h2>
+      <label>Case slug<input name="slug" required maxlength="48" pattern="[a-z0-9](?:[a-z0-9\-]{0,46}[a-z0-9])?" placeholder="operation-lighthouse"></label>
+      <label>Case type<select name="case_type"><option value="cti-campaign">CTI campaign</option><option value="client-surface">Client surface</option></select></label>
+      <label>Title<input name="title" maxlength="120"></label>
+      <label>Description<textarea name="description" maxlength="2000" rows="3"></textarea></label>
+      <label>Tags<input name="tags" maxlength="240" placeholder="Comma-separated tags"></label>
+      <p id="case-error" role="status"></p>
+      <div class="toolbar"><button id="case-cancel" type="button">Cancel</button><button class="primary" type="submit">Create case</button></div>
+    </form>
+  </dialog>
 </body>
 </html>

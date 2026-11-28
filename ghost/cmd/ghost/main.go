@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"ghostrecon/agent"
+	"ghostrecon/db"
 	"ghostrecon/server"
 )
 
@@ -29,19 +30,32 @@ func main() {
 	python := flag.String("python", "python", "Python interpreter")
 	state := flag.String("state-dir", "", "alternate state directory")
 	scope := flag.String("scope", "", "alternate scope file")
+	cases := flag.String("cases-dir", "", "alternate case catalog directory")
 	port := flag.String("port", "8787", "loopback port")
 	flag.Parse()
 
-	bridge := agent.Bridge{Python: *python, Root: absolute(*root), State: absolute(*state), Scope: absolute(*scope)}
+	bridge := agent.Bridge{Python: *python, Root: absolute(*root), State: absolute(*state), Scope: absolute(*scope), Cases: absolute(*cases)}
 	if _, err := os.Stat(filepath.Join(bridge.Root, "ghostrecon.py")); err != nil {
 		log.Fatal("Set -root to the GhostRecon repository")
 	}
+	indexDir := bridge.State
+	if indexDir == "" {
+		indexDir = filepath.Join(bridge.Root, "state")
+	}
+	if err := os.MkdirAll(indexDir, 0700); err != nil {
+		log.Fatal(err)
+	}
+	index, err := db.Open(filepath.Join(indexDir, "case_index.sqlite"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer index.Close()
 	listener, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", *port))
 	if err != nil {
 		log.Fatal(err)
 	}
 	host := listener.Addr().String()
-	dashboard := &http.Server{Handler: server.New(bridge, host), ReadHeaderTimeout: 5 * time.Second,
+	dashboard := &http.Server{Handler: server.NewWithCases(bridge, host, index), ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: 10 * time.Second, WriteTimeout: 80 * time.Second, IdleTimeout: 30 * time.Second}
 	log.Printf("GhostRecon dashboard at http://%s", host)
 	log.Fatal(dashboard.Serve(listener))

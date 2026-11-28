@@ -1,13 +1,24 @@
 
 import {bindRun} from "./run-control.js";
-import {renderGraph} from "./lineage-graph.js";
+import {node, renderGraph} from "./lineage-graph.js";
 import {renderFindings} from "./task-console.js";
 
 const status = document.querySelector("#status");
+const selector = document.querySelector("#case-select");
+const dialog = document.querySelector("#case-dialog");
+const createForm = document.querySelector("#case-create");
+const caseError = document.querySelector("#case-error");
+const names = {"cti-campaign": "CTI campaign", "client-surface": "Client surface"};
+let selected = new URLSearchParams(window.location.search).get("case") || "";
+let catalog = new Map();
+let revision = 0;
+let saves = Promise.resolve();
+
 function report(message, error = false) {
   status.textContent = message;
   status.dataset.error = String(error);
 }
+
 async function api(route, body) {
   const response = await fetch("/api/" + route, body === undefined ? undefined : {
     method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)
@@ -15,14 +26,104 @@ async function api(route, body) {
   if (!response.ok) throw new Error((await response.text()).trim() || "GhostRecon request failed.");
   return response.json();
 }
-async function refresh() {
-  const state = await api("state");
-  renderGraph(document.querySelector("#graph"), state.planner);
-  renderFindings(document.querySelector("#findings"), state, api, refresh, report);
+
+function scoped(slug, route, body) {
+  return api(route + (slug ? "?case=" + encodeURIComponent(slug) : ""), body);
 }
+
+function selectCase(slug) {
+  selected = slug;
+  const url = new URL(window.location);
+  url.searchParams.set("case", slug);
+  window.history.replaceState(null, "", url);
+  report("");
+  reload();
+}
+
+function renderOverlaps(alerts, graph, slug) {
+  const panel = document.querySelector("#overlaps");
+  panel.replaceChildren();
+  document.querySelector("#overlap-count").textContent = alerts.length;
+  if (!alerts.length) panel.append(node("p", "No shared confirmed indicators."));
+  for (const alert of alerts) {
+    const other = slug === alert.left_case ? alert.right_case : alert.left_case;
+    const button = node("button");
+    button.type = "button";
+    button.className = "alert-item";
+    button.append(node("strong", alert.indicator_value), node("small", catalog.get(other)?.title || other));
+    button.onclick = () => graph.select(alert.id, true);
+    panel.append(button);
+  }
+}
+
+async function refresh() {
+  const turn = ++revision;
+  await saves;
+  const cases = await api("cases");
+  if (turn !== revision) return;
+  catalog = new Map(cases.map(item => [item.slug, item]));
+  if (selected && selected !== "legacy" && !catalog.has(selected)) selected = "";
+  const state = await scoped(selected, "state");
+  if (turn !== revision) return;
+  const slug = state.case_slug || "legacy";
+  const alerts = slug === "legacy" ? [] : await api("cases/" + encodeURIComponent(slug) + "/overlaps");
+  if (turn !== revision) return;
+  selected = slug;
+  selector.replaceChildren(new Option("Single workspace", "legacy"),
+    ...cases.map(item => new Option(item.title, item.slug)));
+  selector.value = slug;
+  const meta = catalog.get(slug);
+  document.querySelector("#case-title").textContent = meta?.title || "Single workspace";
+  document.querySelector("#case-type").textContent = names[meta?.case_type] || "Investigation workspace";
+  const description = document.querySelector("#case-description");
+  description.textContent = meta?.description || "";
+  description.hidden = !description.textContent;
+  const persist = patch => {
+    saves = saves.then(() => api("tasks/" + encodeURIComponent(slug) + "/layout", patch)).catch(error => {
+      if (selected === slug) report(error.message, true);
+    });
+  };
+  const graph = renderGraph(document.querySelector("#graph"), state, alerts,
+    name => catalog.get(name)?.title || name, persist, {
+      inspector: document.querySelector("#inspector"),
+      summary: document.querySelector("#graph-summary"),
+      zoom: document.querySelector("#graph-zoom"),
+      fit: document.querySelector("#fit"),
+      reset: document.querySelector("#reset-layout")
+    });
+  renderOverlaps(alerts, graph, slug);
+  renderFindings(document.querySelector("#findings"), state,
+    (route, body) => scoped(slug, route, body), refresh, report, id => graph.select(id, true));
+}
+
 function reload() {
   refresh().catch(error => report(error.message, true));
 }
+
 document.querySelector("#refresh").addEventListener("click", reload);
-bindRun(document.querySelector("#run"), api, refresh, report);
+selector.addEventListener("change", () => selectCase(selector.value));
+document.querySelector("#new-case").onclick = () => {
+  caseError.textContent = "";
+  dialog.showModal();
+};
+document.querySelector("#case-cancel").onclick = () => dialog.close();
+createForm.addEventListener("submit", async event => {
+  event.preventDefault();
+  const data = Object.fromEntries(new FormData(createForm));
+  data.tags = data.tags.split(",").map(tag => tag.trim()).filter(Boolean);
+  const button = createForm.querySelector("[type=submit]");
+  button.disabled = true;
+  caseError.textContent = "";
+  try {
+    const created = await api("cases", data);
+    createForm.reset();
+    dialog.close();
+    selectCase(created.slug);
+  } catch (error) {
+    caseError.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+bindRun(document.querySelector("#run"), (route, body) => scoped(selected, route, body), refresh, report);
 reload();

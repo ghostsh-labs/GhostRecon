@@ -23,6 +23,10 @@ type Backend interface {
 }
 
 func New(backend Backend, host string) http.Handler {
+	return newHandler(backend, host, nil)
+}
+
+func newHandler(backend Backend, host string, cases *caseRoutes) http.Handler {
 	mux := http.NewServeMux()
 	ui, err := fs.Sub(assets, "ui")
 	if err != nil {
@@ -40,7 +44,15 @@ func New(backend Backend, host string) http.Handler {
 		io.Copy(w, body)
 	})
 	mux.Handle("GET /ui/", http.StripPrefix("/ui/", static))
+	if cases != nil {
+		cases.register(mux, host)
+	}
 	mux.HandleFunc("GET /api/state", func(w http.ResponseWriter, r *http.Request) {
+		if cases != nil {
+			result, err := cases.backend.SnapshotCase(r.Context(), r.URL.Query().Get("case"))
+			reply(w, result, err)
+			return
+		}
 		result, err := backend.Snapshot(r.Context())
 		reply(w, result, err)
 	})
@@ -53,6 +65,11 @@ func New(backend Backend, host string) http.Handler {
 			reply(w, nil, err)
 			return
 		}
+		if cases != nil {
+			result, err := cases.backend.RunCase(r.Context(), r.URL.Query().Get("case"), request)
+			reply(w, result, err)
+			return
+		}
 		result, err := backend.Run(r.Context(), request)
 		reply(w, result, err)
 	})
@@ -63,6 +80,11 @@ func New(backend Backend, host string) http.Handler {
 			Escalate bool
 		}
 		if !decode(w, r, &request, host) {
+			return
+		}
+		if cases != nil {
+			result, err := cases.backend.TriageCase(r.Context(), r.URL.Query().Get("case"), request.Finding, request.Status, request.Escalate)
+			reply(w, result, err)
 			return
 		}
 		result, err := backend.Triage(r.Context(), request.Finding, request.Status, request.Escalate)

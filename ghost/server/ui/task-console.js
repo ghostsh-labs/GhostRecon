@@ -3,7 +3,7 @@ import {node} from "./lineage-graph.js";
 
 const statuses = ["unverified", "confirmed_exposure", "remediated", "false_positive"];
 
-export function renderFindings(container, state, post, refresh, report) {
+export function renderFindings(container, state, post, refresh, report, inspect) {
   container.replaceChildren();
   const entries = Object.entries(state.findings);
   if (!entries.length) container.append(node("p", "No exposure findings."));
@@ -15,14 +15,9 @@ export function renderFindings(container, state, post, refresh, report) {
     const provenance = node("p", [artifact?.confidence, artifact?.source_platform, artifact?.masked_preview].filter(Boolean).join(" · "));
     article.append(provenance);
     if (artifact) {
-      const link = node("a", "View linked artifact");
-      link.href = "#" + finding.artifact;
-      link.addEventListener("click", () => {
-        const target = document.getElementById(finding.artifact);
-        for (let parent = target; parent; parent = parent.parentElement) {
-          if (parent.tagName === "DETAILS") parent.open = true;
-        }
-      });
+      const link = node("button", "View linked artifact");
+      link.type = "button";
+      link.onclick = () => inspect(finding.artifact);
       article.append(link);
     }
     const form = node("form");

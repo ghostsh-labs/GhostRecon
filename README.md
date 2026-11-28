@@ -86,4 +86,22 @@ Imports retain bounded, typed fields with a SHA-256 digest of the input. The gau
 
 The planner receives count deltas since the last successful turn and up to eight confirmed artifacts, capped at two per collector with three normalized examples per indicator type. It retains the graph IDs needed for patch proposals. The **kali-passive** and **kali-active** presets load the corresponding playbooks. The model request ceiling is 24 KiB.
 
-Run **python -m pytest** from the repository root and **go test ./...** and **go vet ./...** from **ghost/**.
+## Investigation cases and overlaps
+
+~~~powershell
+python .\ghostrecon.py case create campaign-alpha --type cti-campaign --title "Campaign Alpha" --tag intrusion
+python .\ghostrecon.py case create client-edge --type client-surface --title "Client Edge"
+python .\ghostrecon.py case list
+python .\ghostrecon.py case use client-edge
+python .\ghostrecon.py run --case campaign-alpha --kind domain --seed example.org --source ct
+python .\ghostrecon.py overlaps --case campaign-alpha
+python .\ghostrecon.py export-iocs --case client-edge --format json
+~~~
+
+Each named case keeps its metadata, scope, planner, exposures and canvas layout in **cases/<slug>/**. New cases start with an empty active allow list. Edit the case's **scope.json** to approve its active targets. The global **--cases-dir** selects a custom catalog. With a custom **--state-dir**, the default catalog is its **cases/** subdirectory. Use **--case legacy** to access the single-workspace files while a named case is active.
+
+A shared normalized indicator creates an overlap only when both cases have a confirmed artifact with an evidence digest. The alert lists both cases and both digests. CIDRs match by canonical prefix. Domains and subdomains match by normalized fully qualified name. The CLI stores alerts in **state/overlaps.json**. The Go dashboard rebuilds its local SQLite case index from the shared case files and queries the same indicators. [SQLite Go driver](https://pkg.go.dev/modernc.org/sqlite@v1.38.2)
+
+The dashboard case picker switches the displayed workspace. Click a box or overlap alert to inspect its evidence. Drag a box to save its position in that case. Drag the canvas to pan, use the wheel to zoom, and use **Fit** or **Reset layout** to return to a readable view.
+
+Run **python -m pytest** from the repository root and **go test ./...** and **go vet ./...** from **ghost/**. The browser integration test uses Playwright Chromium when installed.
