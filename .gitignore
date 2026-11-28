@@ -1,27 +1,13 @@
 __pycache__/
 *.pyc
 .pytest_cache/
-
-# Secrets: captured sessions / test-account identities. Never commit.
+state/*
+!state/scope.json
+*.exe
+*.out
+*.err
+*.log
+*.dump
+*.db
+.env
 identities.*.yaml
-!identities.example.yaml
-
-# Local state and testing data (sensitive, changes constantly).
-data/
-
-# Untrusted third-party code under audit (each has its own git history).
-targets/
-web3/contests/
-
-# Scratch output
-scratch_*
-
-# GhostBounty runtime state (regenerated each run)
-state/telemetry.log
-state/_codex_turn.out
-state/*.tmp
-state/planner.json
-state/findings.json
-
-# Chrome/Electron GPU debug noise
-debug.log

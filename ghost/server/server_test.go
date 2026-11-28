@@ -1,47 +1,74 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
-	"ghost/agent"
+	"ghostrecon/intake"
 )
 
-func TestStateReportsWorkerMode(t *testing.T) {
-	d, task := reviewFixture(t)
-	h := New(d).Handler()
-	original := agent.LiveFetch
-	t.Cleanup(func() { agent.LiveFetch = original })
-	for _, live := range []bool{false, true} {
-		agent.LiveFetch = live
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/state?exp=%d", task.ExplorationID), nil))
-		var state struct {
-			Live *bool `json:"live"`
-		}
-		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &state) != nil || state.Live == nil || *state.Live != live {
-			t.Fatalf("GET state with LiveFetch=%t returned %d %s", live, w.Code, w.Body.String())
+type fixture struct {
+	requests []intake.Run
+}
+
+func (f *fixture) Snapshot(context.Context) (json.RawMessage, error) {
+	return json.RawMessage("{}"), nil
+}
+
+func (f *fixture) Run(_ context.Context, r intake.Run) (json.RawMessage, error) {
+	f.requests = append(f.requests, r)
+	return json.RawMessage("{}"), nil
+}
+
+func (f *fixture) Triage(context.Context, string, string, bool) (json.RawMessage, error) {
+	return json.RawMessage("{}"), nil
+}
+
+func TestDashboardAssets(t *testing.T) {
+	host := "127.0.0.1:8787"
+	handler := New(&fixture{}, host)
+	for _, item := range []struct{ path, content string }{
+		{"/", "GhostRecon"}, {"/ui/dashboard.css", ".panel"}, {"/ui/workspace.js", "renderGraph"},
+		{"/ui/lineage-graph.js", "renderGraph"}, {"/ui/run-control.js", "bindRun"},
+		{"/ui/task-console.js", "renderFindings"},
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest("GET", "http://"+host+item.path, nil))
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), item.content) {
+			t.Errorf("%s returned %d or missing content", item.path, rec.Code)
 		}
 	}
 }
 
-// Keep the HTML entry point and the embedded assets it references in sync.
-func TestDashboardAssets(t *testing.T) {
-	handler := New(nil).Handler()
-	page := httptest.NewRecorder()
-	handler.ServeHTTP(page, httptest.NewRequest(http.MethodGet, "/", nil))
-	for _, path := range []string{"/dashboard.css", "/task-console.js", "/workspace.js", "/run-control.js"} {
-		if !strings.Contains(page.Body.String(), `"`+path+`"`) {
-			t.Errorf("dashboard does not reference %s", path)
+func TestInvestigationGate(t *testing.T) {
+	host := "127.0.0.1:8787"
+	backend := &fixture{}
+	handler := New(backend, host)
+	for _, item := range []struct {
+		origin, requestHost, body string
+		code                      int
+	}{
+		{"https://external.test", host, "{\"mode\":\"active\"}", 403},
+		{"http://" + host, "external.test", "{\"mode\":\"active\"}", 403},
+		{"http://" + host, host, "{\"source\":\"dns\",\"kind\":\"domain\",\"seed\":\"example.test\"}", 400},
+		{"http://" + host, host, "{\"source\":\"ct\",\"kind\":\"domain\",\"seed\":\"example.test\",\"method\":\"POST\"}", 400},
+		{"http://" + host, host, "{\"source\":\"ct\",\"kind\":\"domain\",\"seed\":\"example.test\",\"rate\":500}", 400},
+		{"http://" + host, host, "{\"source\":\"ct\",\"kind\":\"domain\",\"seed\":\"example.test\"}", 200},
+	} {
+		request := httptest.NewRequest(http.MethodPost, "http://"+item.requestHost+"/api/run", strings.NewReader(item.body))
+		request.Header.Set("Origin", item.origin)
+		request.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != item.code {
+			t.Errorf("got %d, want %d for %s", response.Code, item.code, item.body)
 		}
-		asset := httptest.NewRecorder()
-		handler.ServeHTTP(asset, httptest.NewRequest(http.MethodGet, path, nil))
-		if asset.Code != http.StatusOK || asset.Body.Len() == 0 {
-			t.Errorf("GET %s returned %d with %d bytes", path, asset.Code, asset.Body.Len())
-		}
+	}
+	if len(backend.requests) != 1 || backend.requests[0].Source != "ct" {
+		t.Fatalf("unexpected requests reached the backend: %+v", backend.requests)
 	}
 }

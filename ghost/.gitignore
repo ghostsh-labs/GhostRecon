@@ -1,7 +1,2 @@
-# build artifacts + run logs
-/ghost
-/ghost.exe
-*.out
-*.err
-/ghost.exe~
-/dist/
+/ghostrecon
+/ghostrecon.exe

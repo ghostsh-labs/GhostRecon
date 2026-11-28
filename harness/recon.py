@@ -1,0 +1,254 @@
+
+"""Fixed third-party collectors and scoped, read-only target operations."""
+
+import http.client
+import ipaddress
+import json
+import re
+import socket
+import ssl
+import time
+from urllib.parse import urlencode
+
+from .scope import domain, ip
+from .secrets import detect, digest, project_credentials, scrub
+
+PASSIVE = {
+    "ct": ("crt.sh", "/", {"domain"}),
+    "archive": ("web.archive.org", "/cdx/search/cdx", {"domain"}),
+    "bgp": ("stat.ripe.net", "/data/announced-prefixes/data.json", {"asn"}),
+    "routing": ("stat.ripe.net", "/data/network-info/data.json", {"ip"}),
+    "github-org": ("api.github.com", "/orgs", {"organization"}),
+}
+ACTIVE = {"dns", "tls", "headers", "robots", "sitemap", "security", "well-known"}
+DNS_TYPES = {"A": 1, "AAAA": 28, "CNAME": 5, "MX": 15, "TXT": 16, "NS": 2}
+METADATA = {
+    "robots": "/robots.txt", "sitemap": "/sitemap.xml", "security": "/security.txt",
+    "well-known": "/.well-known/security.txt",
+}
+MAX_BYTES = 1024 * 1024
+TIMEOUT = 8
+
+
+class PinnedHTTPS(http.client.HTTPSConnection):
+    def __init__(self, host, address):
+        super().__init__(host, port=443, timeout=TIMEOUT, context=ssl.create_default_context())
+        self.address = address
+
+    def connect(self):
+        connected = socket.create_connection((str(self.address), 443), timeout=TIMEOUT)
+        try:
+            self.sock = self._context.wrap_socket(connected, server_hostname=self.host)
+        except BaseException:
+            connected.close()
+            raise
+
+
+class Network:
+    def __init__(self, scope, mode, mark_request):
+        self.scope = scope
+        self.mode = mode
+        self.mark_request = mark_request
+
+    def provider_address(self, host, subject):
+        zone = {"web.archive.org": "archive.org", "stat.ripe.net": "ripe.net",
+                "api.github.com": "github.com"}.get(host, host)
+        if (subject == zone or subject.endswith("." + zone) or self.scope.includes(host)
+                or self.scope.excluded(host)):
+            raise ValueError("OSINT provider overlaps investigation scope")
+        for record in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM):
+            address = ip(record[4][0])
+            if (address.is_global and not address.is_multicast and not address.is_reserved
+                    and str(address) != subject and not self.scope.includes(str(address))
+                    and not self.scope.excluded(str(address))):
+                return address
+        raise ValueError("No independent public OSINT provider address")
+
+    def request(self, host, address, method, path):
+        if method not in {"GET", "HEAD"}:
+            raise ValueError("Only GET and HEAD are permitted")
+        self.mark_request()
+        deadline = time.monotonic() + TIMEOUT
+        with PinnedHTTPS(host, address) as connection:
+            connection.request(method, path, headers={"User-Agent": "GhostRecon/1", "Accept-Encoding": "identity"})
+            with connection.getresponse() as response:
+                # A redirect is an observation. The client never follows its Location.
+                chunks = bytearray()
+                while time.monotonic() < deadline:
+                    chunk = response.read1(min(32768, MAX_BYTES + 1 - len(chunks)))
+                    if not chunk:
+                        return response.status, response.getheaders(), bytes(chunks)
+                    chunks.extend(chunk)
+                    if len(chunks) > MAX_BYTES:
+                        raise ValueError("Response exceeds GhostRecon's evidence limit")
+                raise ValueError("Evidence collection timed out")
+
+    def passive(self, source, kind, value):
+        host, path, kinds = PASSIVE[source]
+        if self.mode != "passive" or kind not in kinds:
+            raise ValueError("Source requires a compatible passive seed")
+        if source == "ct":
+            query = {"q": "%." + value, "output": "json"}
+        elif source == "archive":
+            query = {"url": value + "/*", "output": "json", "fl": "timestamp,original",
+                     "limit": 100, "collapse": "urlkey"}
+        elif source == "github-org":
+            if (not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?", value)
+                    or value.lower() == "github"):
+                raise ValueError("Expected an independent GitHub organization handle")
+            path += f"/{value}/repos"
+            query = {"type": "public", "per_page": 20}
+        else:
+            query = {"resource": value}
+        path += "?" + urlencode(query)
+        exchange = self.request(host, self.provider_address(host, value), "GET", path)
+        result = json_response(exchange)
+        # Project typed facts only. Evidence content and returned URLs stay in memory.
+        if source == "ct":
+            facts = sorted({name for row in result for line in row["name_value"].splitlines()
+                            if (name := clean_domain(line)) and (name == value or name.endswith("." + value))})[:500]
+        elif source == "archive":
+            from urllib.parse import urlsplit
+
+            facts = sorted({(date, name) for date, url in result[1:]
+                            if len(date) == 14 and date.isascii() and date.isdigit()
+                            and (name := clean_domain(urlsplit(url).hostname or ""))
+                            and (name == value or name.endswith("." + value))})
+        elif source == "bgp":
+            facts = sorted({str(ipaddress.ip_network(item["prefix"])) for item in result["data"]["prefixes"]})[:500]
+        elif source == "github-org":
+            facts = [{"repository": row["name"], "fork": row["fork"] is True} for row in result[:20]
+                     if row["private"] is False and re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", row["name"])]
+        else:
+            facts = {"prefix": str(ipaddress.ip_network(result["data"]["prefix"])),
+                     "asns": [int(asn) for asn in result["data"]["asns"]]}
+        return observation(host, exchange, facts)
+
+    def dns(self, host, record, *, for_connection=False):
+        self.require_active(host)
+        path = "/resolve?" + urlencode({"name": host + ".", "type": record})
+        exchange = self.request("dns.google", ip("8.8.8.8"), "GET", path)
+        data = json_response(exchange)
+        if data["Status"] not in (0, 3) or data.get("TC") is True:
+            raise ValueError("DNS provider returned an error")
+        rows = data.get("Answer", [])
+        if for_connection:
+            owner = host
+            visited = set()
+            aliases = {domain(row["name"]): domain(row["data"])
+                       for row in rows if row["type"] == DNS_TYPES["CNAME"]}
+            while owner in aliases:
+                if owner in visited:
+                    raise ValueError("DNS alias cycle")
+                visited.add(owner)
+                owner = aliases[owner]
+                self.require_active(owner)
+            rows = [row for row in rows if domain(row["name"]) == owner]
+        answers = [row["data"] for row in rows if row["type"] == DNS_TYPES[record]]
+        return exchange, answers[:30]
+
+    def require_active(self, host):
+        if self.mode != "active":
+            raise ValueError("Active collection requires explicit active mode")
+        self.scope.require(host)
+
+    def address(self, host):
+        try:
+            address = ip(host)
+        except ValueError:
+            for record in ("A", "AAAA"):
+                _, answers = self.dns(host, record, for_connection=True)
+                if answers:
+                    address = ip(answers[0])
+                    break
+            else:
+                raise ValueError("No DNS address was returned")
+        self.scope.require_address(host, address)
+        return address
+
+    def active(self, source, kind, host, record):
+        if source not in ACTIVE or kind not in {"domain", "ip"} or (source == "dns" and kind != "domain"):
+            raise ValueError("Active collection requires a compatible domain or IP seed")
+        self.require_active(host)
+        if source == "dns":
+            exchange, answers = self.dns(host, record)
+            facts = dns_facts(record, answers)
+            return observation("dns.google", exchange, {"record_type": record, "answers": facts})
+        address = self.address(host)
+        if source == "tls":
+            self.mark_request()
+            with PinnedHTTPS(host, address) as connection:
+                connection.connect()
+                cert = connection.sock.getpeercert()
+                binary = connection.sock.getpeercert(binary_form=True)
+                facts = {"sans": [value for key, value in cert.get("subjectAltName", [])
+                                  if key in {"DNS", "IP Address"}][:100],
+                         "not_after": cert["notAfter"], "tls_version": connection.sock.version(),
+                         "certificate_sha256": digest(binary), "address": str(address)}
+            return clean_facts(facts), digest(binary), [], host
+        exchange = self.request(host, address, "HEAD" if source == "headers" else "GET", METADATA.get(source, "/"))
+        status, headers, body = exchange
+        allowed = {"apache", "nginx", "iis", "cloudflare", "caddy", "express", "kestrel", "envoy"}
+        headers_by_name = {key.lower(): value for key, value in headers}
+        technology = set()
+        for key in ("server", "x-powered-by"):
+            technology.update(word for word in allowed if word in headers_by_name.get(key, "").lower())
+        facts = {"http_status": status, "technologies": sorted(technology), "address": str(address)}
+        if source in METADATA:
+            facts.update({"metadata_path": METADATA[source], "response_bytes": len(body)})
+        return observation(host, exchange, facts)
+
+
+def dns_facts(record, answers):
+    if record == "TXT":
+        return {"count": len(answers)}
+    if record in {"A", "AAAA"}:
+        return [str(ip(answer)) for answer in answers]
+    if record in {"CNAME", "NS"}:
+        return [domain(answer) for answer in answers]
+    facts = []
+    for answer in answers:
+        preference, host = answer.split()
+        number = int(preference)
+        if number not in range(65536):
+            raise ValueError("Invalid MX preference")
+        facts.append({"preference": number, "host": None if host == "." else domain(host)})
+    return facts
+
+
+def clean_domain(value):
+    try:
+        return domain(value.removeprefix("*."))
+    except ValueError:
+        return ""
+
+
+def json_response(exchange):
+    status, _, body = exchange
+    if status != 200:
+        raise ValueError("Intelligence provider returned an unsuccessful response")
+    return json.loads(body)
+
+
+def observation(platform, exchange, facts):
+    status, headers, body = exchange
+    evidence = json.dumps([status, headers], ensure_ascii=True).encode("ascii") + b"\n" + body
+    secrets = list(detect(body.decode("utf-8", errors="replace")))
+    for key, value in headers:
+        if key.lower() == "set-cookie":
+            cookie = value.partition(";")[0].partition("=")[2]
+            if cookie:
+                secrets.append(("session_cookie", cookie))
+        else:
+            secrets.extend(detect(f"{key}: {value}"))
+    rows = [(kind, value, {}) for kind, value in secrets]
+    return clean_facts(facts, [value for _, value in secrets]), digest(evidence), list(
+        project_credentials(rows, scrub(platform, [value for _, value in secrets]), platform)), platform
+
+
+def clean_facts(facts, known=()):
+    if isinstance(facts, dict):
+        return {key: clean_facts(value, known) for key, value in facts.items()}
+    if isinstance(facts, (list, tuple)):
+        return [clean_facts(item, known) for item in facts]
+    return scrub(facts, known) if isinstance(facts, str) else facts

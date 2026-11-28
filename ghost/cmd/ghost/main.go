@@ -1,97 +1,48 @@
-// Command ghost runs the GHOST backend: the dual-graph Postgres store, and (next
-// milestones) the event-driven engine and the observation dashboard. Authorized
-// web2 bug-bounty testing only; binds localhost. Never auto-submits.
-// See knowledge/artex-review/04-ghost-go-design.md.
 package main
 
 import (
-	"context"
 	"flag"
-	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
-	"os/signal"
-	"syscall"
+	"path/filepath"
 	"time"
 
-	"ghost/agent"
-	"ghost/db"
-	"ghost/dedup"
-	"ghost/server"
+	"ghostrecon/agent"
+	"ghostrecon/server"
 )
 
-var version = "dev"
-
-const banner = `
-   ____ _   _  ___  ____ _____
-  / ___| | | |/ _ \/ ___|_   _|
- | |  _| |_| | | | \___ \ | |
- | |_| |  _  | |_| |___) || |
-  \____|_| |_|\___/|____/ |_|
-`
-
-func main() { os.Exit(run()) }
-
-func run() int {
-	addr := flag.String("addr", "127.0.0.1:8787", "HTTP listen address (localhost only)")
-	dsn := flag.String("dsn", db.DefaultDSN(), "Postgres DSN")
-	dedupOn := flag.Bool("dedup", false, "Run the Phase B duplicate-check consumer (observation only; needs a local Ollama with nomic-embed-text:v1.5). Off until B1 is accepted.")
-	ollamaURL := flag.String("ollama", dedup.DefaultOllamaURL, "Local Ollama URL for duplicate-check embeddings")
-	dedupRate := flag.Int("dedup-rate", 30, "Maximum duplicate-check embeddings per minute, including the burst after Ollama returns")
-	live := flag.Bool("live", false, "LIVE mode: the worker makes real, gated (in-scope + anti-SSRF + rate-limited) HTTP GET requests. Default off = reasoning-only.")
-	def := agent.DefaultFetchLimits
-	hostRPS := flag.Float64("live-host-rps", def.HostRPS, fmt.Sprintf("Live mode: requests per second per host (max %g)", agent.MaxHostRPS))
-	globalRPS := flag.Float64("live-global-rps", def.GlobalRPS, fmt.Sprintf("Live mode: requests per second across all hosts (max %g)", agent.MaxGlobalRPS))
-	jitter := flag.Duration("live-jitter", def.Jitter, fmt.Sprintf("Live mode: random extra delay per host request, 0..value (max %s)", agent.MaxFetchJitter))
-	maxBody := flag.Int("live-max-body", def.MaxBody, fmt.Sprintf("Live mode: response body bytes read per request (%d..%d)", agent.MinBodyCap, agent.MaxBodyCap))
-	calibration := flag.String("calibration-file", "dedup/testdata/calibration_pairs.json", "Dedup calibration pairs file the labeling view reads and writes")
-	flag.Parse()
-	agent.LiveFetch = *live
-	if err := agent.SetFetchLimits(agent.FetchLimits{HostRPS: *hostRPS, GlobalRPS: *globalRPS, Jitter: *jitter, MaxBody: *maxBody}); err != nil {
-		log.Printf("[fetch] refusing to start: %v", err)
-		return 2
+func absolute(value string) string {
+	if value == "" {
+		return ""
 	}
-
-	fmt.Print(banner)
-	mode := "reasoning-only"
-	if *live {
-		mode = "LIVE (gated in-scope HTTP)"
-	}
-	fmt.Printf("  GHOST %s  ·  authorized bug-bounty orchestrator  ·  %s  ·  worker: %s\n\n", version, *addr, mode)
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	store, err := db.Open(ctx, *dsn)
+	path, err := filepath.Abs(value)
 	if err != nil {
-		log.Printf("[db] %v", err)
-		return 1
+		log.Fatal(err)
 	}
-	defer store.Close()
-	log.Printf("[db] connected; dual-graph schema applied; migration 001_finding_review verified")
-	if *dedupOn {
-		cfg := dedup.DefaultConfig()
-		cfg.RatePerMinute = *dedupRate
-		dedup.Start(ctx, store, dedup.NewOllama(*ollamaURL, cfg.OllamaModel()), cfg, 5*time.Second)
-	}
+	return path
+}
 
-	srv := &http.Server{
-		Addr:              *addr,
-		Handler:           server.New(store).WithCalibrationFile(*calibration).Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-	go func() {
-		log.Printf("[http] observation dashboard on http://%s", *addr)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("[http] %v", err)
-		}
-	}()
+func main() {
+	root := flag.String("root", "..", "GhostRecon repository root")
+	python := flag.String("python", "python", "Python interpreter")
+	state := flag.String("state-dir", "", "alternate state directory")
+	scope := flag.String("scope", "", "alternate scope file")
+	port := flag.String("port", "8787", "loopback port")
+	flag.Parse()
 
-	<-ctx.Done()
-	log.Println("shutting down…")
-	sc, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = srv.Shutdown(sc)
-	return 0
+	bridge := agent.Bridge{Python: *python, Root: absolute(*root), State: absolute(*state), Scope: absolute(*scope)}
+	if _, err := os.Stat(filepath.Join(bridge.Root, "ghostrecon.py")); err != nil {
+		log.Fatal("Set -root to the GhostRecon repository")
+	}
+	listener, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", *port))
+	if err != nil {
+		log.Fatal(err)
+	}
+	host := listener.Addr().String()
+	dashboard := &http.Server{Handler: server.New(bridge, host), ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout: 10 * time.Second, WriteTimeout: 80 * time.Second, IdleTimeout: 30 * time.Second}
+	log.Printf("GhostRecon dashboard at http://%s", host)
+	log.Fatal(dashboard.Serve(listener))
 }
