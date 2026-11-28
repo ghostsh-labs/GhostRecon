@@ -1,0 +1,652 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GHOST · Operator console</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2336d3b0'/%3E%3Cpath d='M23 10a9 9 0 1 0 1 10v-4h-8' fill='none' stroke='%2304120e' stroke-width='4'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/dashboard.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to workspace</a>
+<div class="layout">
+
+<header id="topbar">
+  <label class="switcher">Task <select id="tasks" aria-label="Selected task"></select></label>
+  <span class="spacer"></span>
+  <span id="runstate" role="status" title="Run state of the selected task"><span class="dot" aria-hidden="true"></span><span class="label">—</span></span>
+  <a id="lock" class="badge" href="#scope">Scope unavailable</a>
+  <a id="newbtn" class="action" href="#intake">+ New task</a>
+</header>
+
+<aside class="rail">
+  <div class="brand"><span aria-hidden="true" class="mark">G</span> GHOST</div>
+  <nav aria-label="Workspace">
+    <div class="navhead">Mission</div>
+    <a href="#overview"><i aria-hidden="true">◫</i>Overview</a>
+    <div class="navhead">Setup</div>
+    <a href="#scope"><i aria-hidden="true">◎</i>Program scope</a>
+    <a href="#tasks-index"><i aria-hidden="true">☷</i>Task index</a>
+    <a href="#intake"><i aria-hidden="true">＋</i>New task</a>
+    <div class="navhead">Dedup</div>
+    <a href="#calibration"><i aria-hidden="true">≈</i>Calibration</a>
+  </nav>
+  <div class="connection"><span id="conn" role="status">Activity offline</span></div>
+</aside>
+
+<div id="center-wrap">
+<main id="content" tabindex="-1">
+  <div class="heading"><div><div id="context" class="eyebrow">Workspace</div><h1 id="page-title">Mission control</h1></div><span id="sync" role="status"></span></div>
+  <div id="msg" role="status"></div>
+  <p id="identity-warning" class="warn" hidden>Program identity unverified. Findings on this task cannot be checked for duplicates until linked. <a href="#scope">Program scope →</a></p>
+
+  <!-- ===== mission control (primary, always composed) ===== -->
+  <div id="mc-center">
+    <article class="card brief"><h2>Task brief <span class="badge" id="task-status">No selection</span></h2>
+      <div class="body">
+        <p id="goal" class="ctx-goal">Select or create a task.</p>
+        <div class="metrics">
+          <a href="#scope"><span>In scope</span><strong id="metric-in">—</strong></a>
+          <a href="#scope"><span>Excluded</span><strong id="metric-out">—</strong></a>
+          <a href="#findings"><span>Submission-ready</span><strong id="metric-findings">—</strong></a>
+        </div>
+      </div>
+    </article>
+
+    <article class="card" id="run-card"><h2 class="visually-hidden">Run</h2>
+      <div class="body"><div class="run-row">
+        <label class="run-type-label">Run <select id="run-type" aria-label="Run type">
+          <option value="step">Single step</option>
+          <option value="recon">Recon sweep</option>
+        </select></label>
+        <button type="button" id="runbtn" disabled>Run 1</button>
+        <span class="run-auto">
+          <label class="run-n-label">N <input type="number" id="run-n" min="1" max="100" step="1" value="10" aria-label="Iterations to run" disabled></label>
+          <button type="button" id="run-n-btn" disabled>Run N</button>
+          <button type="button" id="run-forever" disabled>Run until Stop</button>
+          <button type="button" id="run-stop" hidden>Stop</button>
+        </span>
+        <div class="run-status">
+          <p class="run-meta" id="run-note" hidden></p>
+          <p class="run-meta" id="run-progress" role="status"></p>
+        </div>
+        <div class="run-mode-box">
+          <span class="run-meta" id="run-mode">Mode: unknown</span>
+          <span class="run-meta" id="run-llmnote">Each iteration makes LLM calls.</span>
+          <span class="run-meta" id="recon-cost" hidden>Recon sweeps make many LLM calls. Monitor your token usage.</span>
+        </div>
+      </div></div>
+    </article>
+
+    <div class="grid2 mc-row">
+      <article class="card"><h2>Agents now</h2>
+        <div class="body"><div id="workers">Select a task to view its workers.</div>
+          <p class="muted" id="latest" style="margin-top:8px">Select a task to view activity.</p></div>
+      </article>
+      <article class="card"><h2>Exploration</h2>
+        <div class="body" id="tree">Select a task to view records.</div>
+      </article>
+    </div>
+
+    <article class="card activity-card"><h2>Activity
+      <label class="follow-control"><input type="checkbox" id="follow" checked>
+        <span id="follow-label">Following latest — click to pause</span></label></h2>
+      <div class="tools">
+        <input type="search" id="search" aria-label="Search worker output" placeholder="Search output…">
+        <select id="worker-filter" aria-label="Filter by worker"><option value="">All workers</option></select>
+        <label><input type="checkbox" id="errors"> Errors only</label>
+      </div>
+      <div class="scrollbox" id="activity"><p class="empty">Select a task to view output.</p></div>
+    </article>
+  </div>
+
+  <!-- ===== secondary views (swap the center) ===== -->
+  <section id="scope" data-secondary hidden>
+    <article class="card"><h2>Verified program</h2><div class="body">
+      <p id="intake-record"></p><p id="registry-record"></p>
+      <button id="link-program" type="button" disabled>Link verified program</button>
+      <form id="link-form" hidden><fieldset><legend>Verify program for this intake</legend>
+        <div id="link-choice"></div><button type="submit">Confirm program link</button>
+        <button type="button" id="link-cancel">Cancel</button><p role="status" id="link-status"></p>
+      </fieldset></form>
+    </div></article>
+    <article class="card"><h2>Task targets</h2><div class="body" id="scope-selected">Select a task to view its boundary.</div></article>
+    <div class="grid2">
+      <article class="card includes"><h2>In scope</h2><div class="body" id="scope-in">Select a task to view inclusions.</div></article>
+      <article class="card excludes"><h2>Out of scope</h2><div class="body" id="scope-out">Select a task to view exclusions.</div></article>
+    </div>
+    <article class="card"><h2>Researcher headers</h2><div class="body">
+      <div id="scope-headers">Select a task to view its program headers.</div>
+      <p class="muted">Added to every live request for this program, after GHOST’s own defaults. Identification only: credential, session, routing and method headers are refused.</p>
+      <button type="button" id="headers-edit">Edit headers</button>
+      <form id="headers-form" hidden><label>One per line, <code>Name: value</code> (empty clears)<textarea id="headers-input" placeholder="X-HackerOne-Researcher: yourhandle"></textarea></label>
+        <button type="submit">Save headers</button> <button type="button" id="headers-cancel">Cancel</button><p role="status" id="headers-status"></p></form>
+    </div></article>
+    <article class="card"><h2>Program policy <a id="plink" target="_blank" rel="noopener"></a></h2><div class="body"><div id="rules">Select a task to view its rules.</div>
+      <details id="policy-details" hidden><summary>Original policy</summary><pre id="policy"></pre></details></div></article>
+  </section>
+
+  <section id="calibration" data-secondary hidden>
+    <article class="card"><h2>Dedup calibration pairs <a class="badge" id="cal-export" href="/api/calibration?download=1" download>Export JSON</a></h2>
+      <div class="body">
+        <p class="muted">Label each synthetic pair: is finding B a duplicate of finding A? Only your label counts; the suggestion is Claude&rsquo;s and is not used. Labels are saved to the calibration file on disk as you go. Nothing here sets or enforces a duplicate threshold.</p>
+        <div class="cal-progress-row"><span id="cal-progress"></span><div class="cal-track" aria-hidden="true"><div id="cal-bar"></div></div>
+          <select id="cal-filter" aria-label="Filter calibration pairs"><option value="all">All pairs</option><option value="todo">Not labelled</option><option value="done">Labelled</option><option value="differs">Differs from suggestion</option></select></div>
+        <p id="cal-status" role="status"></p>
+        <div id="cal-list"></div>
+      </div>
+    </article>
+  </section>
+
+  <section id="tasks-index" data-secondary hidden>
+    <article class="card"><h2>Recent tasks <span id="task-count" class="badge"></span></h2>
+      <div class="tools"><input id="task-search" type="search" aria-label="Search tasks" placeholder="Search program, goal or task ID…">
+      <select id="status-filter" aria-label="Filter task status"><option value="">All statuses</option><option>created</option><option>running</option><option>paused</option><option>done</option><option>failed</option></select></div>
+      <div id="task-list" class="body">Loading tasks…</div>
+    </article>
+  </section>
+
+  <section id="intake" data-secondary hidden><form id="newform" class="card intake"><fieldset><legend>Program</legend>
+    <label>Program name<input id="f_name" placeholder="acme" required></label>
+    <label>Platform<input id="f_platform" placeholder="hackerone" value="hackerone"></label>
+    <label>Program URL<input id="f_url" placeholder="https://hackerone.com/acme"></label>
+    <div id="intake-choice"></div>
+    </fieldset><fieldset><legend>Policy import</legend><div class="import">
+      <div class="rhead">Import the program’s policy and scope export to prefill the boundary.</div>
+      <label>Paste the program's policy text<textarea id="f_policy" placeholder="Paste the full policy page text here"></textarea></label>
+      <label>Scope CSV (HackerOne: Scope tab → Download CSV)<input type="file" id="f_csvfile" accept=".csv,text/csv"></label>
+      <button type="button" id="parsebtn">⇩ Parse into the fields below</button>
+      <div id="parseresult"></div>
+    </div>
+    </fieldset><fieldset><legend>Boundary and objective</legend><label>In-scope (one per line)<textarea id="f_in" placeholder="*.example.com&#10;api.example.com"></textarea></label>
+    <label>Out-of-scope (one per line)<textarea id="f_out" placeholder="blog.example.com"></textarea></label>
+    <label>Rules (one per line; allow:/deny:) — review before creating; nothing here is applied automatically<textarea id="f_rules" placeholder="deny: no DoS or brute force&#10;deny: no automated scanning&#10;deny: don't touch production user data"></textarea></label>
+    <label>Researcher headers (one per line, <code>Name: value</code>) — added to every live request for this program; identification only, never credentials<textarea id="f_headers" placeholder="X-HackerOne-Researcher: yourhandle"></textarea></label>
+    <label>Goal (optional)<textarea id="f_goal" placeholder="leave blank for the default find-bugs goal"></textarea></label>
+    </fieldset><div class="tools"><button type="submit">Create &amp; confirm scope</button><a href="#overview">Close intake</a></div>
+  </form></section>
+</main>
+</div>
+
+<!-- ===== right pane: findings + attention (persistent) ===== -->
+<div id="rightpane">
+  <article class="panel"><h2>Finding register <button id="download" disabled>Download</button></h2>
+    <div class="tools"><input type="search" id="finding-search" placeholder="Search findings…" aria-label="Search findings">
+    <select id="finding-state" aria-label="Filter finding state"><option value="">All states</option><option value="pending_review">Needs review</option><option value="legacy_confirmed">Legacy · review required</option><option value="confirmed">Accepted</option><option value="dismissed">Rejected</option></select></div>
+    <div class="body" id="findings">Select a task to view findings.</div>
+  </article>
+  <article class="panel" id="attention"><h2>Attention</h2><div class="body">
+    <button type="button" class="attn need" id="attention-review" aria-controls="findings" hidden><span class="n"></span><span></span></button>
+    <button type="button" class="attn need" id="attention-program" aria-controls="link-form" hidden><span class="n" aria-hidden="true">!</span> Program unverified — duplicates cannot be checked · Link program</button>
+    <div class="attn need" id="attention-running" hidden>
+      <button type="button" class="attn-link" id="attention-running-go" aria-controls="run-card"></button>
+      <button type="button" id="attention-stop" hidden>Stop</button>
+    </div>
+    <button type="button" class="attn need err" id="attention-error" aria-controls="activity" hidden></button>
+    <button type="button" class="attn need" id="attention-notice" aria-controls="activity" hidden></button>
+    <p class="attn none" id="attention-empty">Select a task.</p>
+  </div></article>
+  <dialog id="finding-dialog" aria-labelledby="review-title"><form id="finding-form">
+    <h3 id="review-title">Review finding</h3>
+    <span class="badge" id="review-identity"></span>
+    <dl><dt>Endpoint</dt><dd id="review-endpoint"></dd><dt>Recorded excerpt</dt><dd id="review-excerpt"></dd></dl>
+    <a id="review-evidence" target="_blank" rel="noopener">Open stored evidence record ↗</a>
+    <label>Reviewer name<input id="review-name" autocomplete="off" required></label>
+    <label><input id="review-attested" type="checkbox" required> I reproduced this finding.</label>
+    <label>Review note (optional)<textarea id="review-note"></textarea></label>
+    <div id="review-error" role="alert"></div>
+    <div><button type="submit" id="review-submit">Accept finding</button> <button type="button" id="review-cancel">Cancel</button></div>
+  </form></dialog>
+</div>
+
+<!-- ===== conversation surface (persistent, read-only record inspector) ===== -->
+<div id="convo">
+  <div id="convo-resize" role="separator" aria-orientation="horizontal" aria-label="Resize conversation pane" tabindex="0"></div>
+  <div class="convo-head"><div class="convo-bar"><h2>Conversation</h2>
+    <div class="convo-modes" role="tablist" aria-label="Conversation mode">
+      <button type="button" role="tab" id="mode-search" aria-selected="true" aria-controls="record-body">Search saved records</button>
+      <button type="button" role="tab" id="mode-ask" aria-selected="false" aria-controls="ask-body">Ask about reasoning</button>
+    </div>
+    <div class="convo-size"><button type="button" id="convo-collapse" aria-expanded="true">Collapse</button><button type="button" id="convo-expand" aria-pressed="false">Expand</button></div>
+    </div>
+    <p class="inspector-note">Searches this task’s saved snapshot and up to 500 loaded activity events. Your question stays in this tab and does not reach a worker.</p>
+    <p class="ask-note" id="ask-note" hidden>The agent answers from its recorded transcripts. It cannot take new actions from this conversation.</p>
+  </div>
+  <div class="scrollbox" id="record-body" aria-label="Saved record searches" aria-live="polite"></div>
+  <div class="scrollbox" id="ask-body" aria-label="Questions about recorded reasoning" aria-live="polite" hidden></div>
+  <div class="composer" id="ask-composer" hidden>
+  <div id="ask-status" role="status">Select a task to ask about its recorded reasoning.</div>
+  <form id="ask-form" class="tools">
+    <textarea id="ask-question" aria-label="Question about the agent's recorded reasoning" maxlength="4000" placeholder="Why did the planner propose this intent?" disabled></textarea>
+    <button id="ask-submit" disabled>Ask</button>
+  </form>
+  <p class="ask-cost">Each question is one LLM call.</p>
+  </div>
+  <div class="composer" id="search-composer">
+  <div class="tools" id="record-actions" hidden><button id="record-back" type="button" hidden>Back to results</button><button id="record-more" type="button" hidden>Load older records</button></div>
+  <div id="record-status" role="status">Select a task to inspect its records.</div>
+  <form id="record-search" class="tools">
+    <select id="record-source" aria-label="Record source" disabled><option value="nodes">Task records</option><option value="events">Activity events</option></select>
+    <input type="search" id="record-query" aria-label="Filter saved records" maxlength="240" placeholder="Ask / filter: kind, summary or #ID…" disabled>
+    <button id="record-submit" disabled>Search snapshot</button>
+  </form>
+  </div>
+</div>
+
+</div><!-- /layout -->
+
+<template id="program-choice">
+  <label>Verified registry program<select name="entry"><option value="">Leave unlinked</option><option value="new">Create verified entry…</option></select></label>
+  <div data-create hidden>
+    <label>Registry name<input name="registryName"></label>
+    <label>Registry platform<input name="platform" placeholder="hackerone, bugcrowd, or private"></label>
+    <label>Verified listing or private authorization reference<input name="reference" placeholder="HTTPS program listing or issuer/document-id"></label>
+  </div>
+  <div data-confirm hidden>
+    <label>Additional verified aliases (optional, one per line)<textarea name="aliases"></textarea></label>
+    <label>Verified by<input name="verifier" autocomplete="off"></label>
+  </div>
+  <small data-registry-status role="status"></small>
+</template>
+<script src="/program-identity.js"></script>
+<script src="/task-console.js"></script>
+<script src="/workspace.js"></script>
+<script src="/run-control.js"></script>
+<script src="/d3-force.bundle.js"></script>
+<script src="/lineage-graph.js"></script>
+<script src="/calibration.js"></script>
+<script>
+const $ = s => document.querySelector(s);
+let es = null, pollTimer = null, curExp = 0, curTaskId = 0, selection = 0;
+let snapshot = null;
+const programIdentity=createProgramIdentity(()=>snapshot,()=>refreshState(curExp,selection));
+
+async function loadTasks(selectExp){
+  const r = await fetch('/api/tasks');
+  if(!r.ok) throw new Error('Could not load tasks (HTTP '+r.status+').');
+  const tasks = await r.json();
+  workspace.setTasks(tasks);
+  const sel = $('#tasks'); sel.innerHTML = '';
+  if(!tasks.length){ const o=document.createElement('option'); o.textContent='— no tasks —'; o.value=''; sel.appendChild(o); }
+  for(const t of tasks){
+    const o=document.createElement('option');
+    o.value=t.exploration_id; o.dataset.company=t.company; o.dataset.title=t.title; o.dataset.taskid=t.id;
+    o.disabled=!t.exploration_id;
+    o.textContent=`#${t.id} ${t.company||t.title} [${t.status}]`;
+    sel.appendChild(o);
+  }
+  const pick=selectExp || new URL(location.href).searchParams.get('exp');
+  if(pick && tasks.some(t=>t.exploration_id && String(t.exploration_id)===String(pick))) sel.value=pick;
+  const o=sel.selectedOptions[0];
+  if(o && +o.value) selectTask(+o.value, o.dataset.taskid, o.dataset.company||'');
+}
+
+function selectTask(exp, taskId, company){
+  const version = ++selection;
+  curExp = exp; curTaskId = +taskId||0;
+  if(es){ es.close(); es=null; }
+  if(pollTimer){ clearTimeout(pollTimer); pollTimer=null; }
+  snapshot=null;
+  programIdentity.reset();
+  workspace.reset();
+  $('#context').textContent=(company || 'Task')+' / Task #'+curTaskId;
+  const url=new URL(location.href);
+  url.searchParams.set('exp',exp);
+  history.replaceState(null,'',url);
+  outputConsole.select(exp);
+  inspector.select(curTaskId,exp);
+  $('#msg').textContent='';
+  $('#goal').textContent='Loading task brief…';
+  $('#rules').replaceChildren();
+  $('#policy-details').hidden=true;
+  $('#policy-details').open=false;
+  $('#policy').textContent='';
+  lineage.reset();
+  convoSize.conceal();
+  $('#tree').textContent='Loading…';
+  headersShown=null;
+  $('#headers-form').hidden=true; $('#headers-edit').hidden=false; $('#headers-status').textContent='';
+  $('#scope-headers').textContent='Loading…';
+  $('#findings').textContent='Loading…';
+  $('#plink').removeAttribute('href');
+  $('#plink').textContent='';
+  $('#sync').textContent='';
+  $('#conn').textContent='Connecting to activity…';
+  setRunState('');
+  scopeReady=false;
+  runControl.setTask(curTaskId);
+  async function poll(){
+    try{ await refreshState(exp,version); }
+    catch(err){ if(version===selection){
+      $('#sync').textContent='Task state unavailable · retrying';
+      $('#lock').textContent='Scope refresh unavailable';
+      $('#lock').classList.remove('ready');
+      scopeReady=false;
+      runControl.observe(null, -1);
+    } }
+    if(version===selection) pollTimer=setTimeout(poll,3000);
+  }
+  poll();
+  es = new EventSource('/api/stream?exp='+exp);
+  es.onopen = ()=> { if(version===selection) $('#conn').textContent='● Activity connected'; };
+  es.onerror = ()=> { if(version===selection) $('#conn').textContent='○ Activity reconnecting'; };
+  es.onmessage = e => {
+    if(version!==selection) return;
+    outputConsole.receive(JSON.parse(e.data));
+    if(runControl.view().busy) checkAckSoon(exp,version);
+  };
+}
+
+// While an iteration is awaited, new activity triggers one state read so the
+// acknowledgement is noticed promptly; the 3 s state poll remains the fallback.
+let ackCheck=null;
+function checkAckSoon(exp,version){
+  if(ackCheck) return;
+  ackCheck=setTimeout(()=>{ ackCheck=null; if(version===selection) refreshState(exp,version).catch(()=>{}); },250);
+}
+
+let scopeReady=false;
+function renderRun(v){
+  const live=v.mode==='live', unknown=v.mode==='unknown';
+  const recon=$('#run-type').value==='recon';
+  $('#run-mode').textContent='Mode: '+(live?'live':unknown?'unknown':'reasoning-only');
+  // Recon sweep is one long run, allowed in every mode; single step uses canRun1.
+  $('#runbtn').disabled=!scopeReady || !(recon ? v.canSweep : v.canRun1);
+  $('#runbtn').textContent=recon ? (v.busy && v.runMode==='recon' ? 'Sweeping…' : 'Run recon sweep')
+                                 : (v.busy && v.target===1 && v.runMode!=='recon' ? 'Working…' : 'Run 1');
+  // Auto-iterate (Run N / until Stop) is single-step only; hide it for a recon sweep.
+  $('.run-auto').hidden=recon;
+  const auto=scopeReady && v.canAuto && !recon;
+  $('#run-n').disabled=!auto; $('#run-n-btn').disabled=!auto; $('#run-forever').disabled=!auto;
+  const looping=v.busy && v.target>1;
+  $('#run-stop').hidden=!looping;
+  $('#run-stop').disabled=!v.canStop;
+  $('#run-stop').textContent=v.stopping ? 'Stopping — waiting for current iteration' : 'Stop';
+  const note=$('#run-note');
+  note.hidden=recon || !(v.task && (live||unknown));
+  note.textContent=live ? 'Auto-iterate is disabled in live mode — one step at a time.' : 'Mode unknown — auto-iterate unavailable.';
+  $('#run-llmnote').hidden=recon;
+  $('#recon-cost').hidden=!recon;
+  const p=$('#run-progress');
+  p.textContent=v.message||'';
+  p.classList.toggle('warn',!!v.error);
+  workspace.attention(); // run-control events start at the first task selection, after setup
+}
+
+function setRunState(status){
+  const rs=$('#runstate'); if(!rs) return;
+  rs.className=''; const label=rs.querySelector('.label');
+  if(status==='running'){ rs.classList.add('running'); label.textContent='running'; }
+  else if(status==='paused'){ rs.classList.add('paused'); label.textContent='paused'; }
+  else label.textContent=status||'idle';
+}
+
+let stateRequest = 0;
+async function refreshState(exp,version){
+  const request = ++stateRequest;
+  const epoch = runControl.epoch();
+  const r=await fetch('/api/state?exp='+exp); if(!r.ok) throw new Error('State unavailable');
+  const s=await r.json();
+  if(version!==selection || request!==stateRequest) return;
+  const firstSnapshot=!snapshot;
+  snapshot=s;
+  if(firstSnapshot) inspector.redrawList();
+  programIdentity.update(s);
+  workspace.update(s);
+  setRunState(s.task_status);
+  scopeReady=!!s.scope?.included?.length;
+  runControl.observe(s, epoch);
+  $('#sync').textContent='Updated '+new Date().toLocaleTimeString();
+  $('#policy-details').hidden=!s.program_policy;
+  $('#policy').textContent=s.program_policy||'';
+  renderHeaders(s.program_headers||[]);
+  $('#goal').className='ctx-goal'; $('#goal').textContent=s.goal||'(no goal)';
+  const link=$('#plink');
+  if(/^https?:\/\//i.test(s.program_url)){ link.href=s.program_url; link.textContent='↗ '+(s.program||'program'); }
+  else { link.textContent=''; link.removeAttribute('href'); }
+  $('#rules').innerHTML = (s.constraints&&s.constraints.length)
+    ? '<div class="rhead">RULES</div>'+s.constraints.map(c=>`<div class="node"><span class="k ${c.kind==='deny'?'finding':'intent'}">${esc(c.kind)}</span> ${esc(c.text)}</div>`).join('')
+    : 'No operation rules recorded.';
+  lineage.update(s, curTaskId, curExp);
+  outputConsole.restate();
+}
+
+// Conversation pane size (presentation only). UI 3c default is compact: the header (with
+// its honesty subtitle) and the composer, no results area, so Activity gets the height.
+// Opening a record, running a search or asking a question reveals the results at the
+// normal size for this task without saving anything. Expand / Collapse / Show and the
+// drag or keyboard (Arrow Up/Down) resize handle are explicit choices: they are saved per
+// viewer in localStorage (guarded; the pane works without storage) and replace compact.
+const convoSize=(()=>{
+  const DEFAULT=240, MIN=120, KEY='ghost.convo.v2';
+  const layout=document.querySelector('.layout'), convo=$('#convo'), sep=$('#convo-resize');
+  const max=()=>Math.round(window.innerHeight*0.7);
+  const expandedH=()=>Math.min(Math.round(window.innerHeight*0.6),560);
+  const clamp=h=>Math.max(MIN,Math.min(h,max()));
+  let st={h:DEFAULT,mode:'compact'}, revealed=false;
+  try{
+    const v=JSON.parse(localStorage.getItem(KEY)||'null');
+    if(v && typeof v.h==='number' && ['compact','default','expanded','collapsed'].includes(v.mode)) st={h:v.h,mode:v.mode};
+  }catch(_){}
+  function apply(save){
+    const collapsed=st.mode==='collapsed', compact=st.mode==='compact' && !revealed;
+    convo.classList.toggle('collapsed',collapsed);
+    convo.classList.toggle('compact',compact);
+    layout.style.setProperty('--convo-h', (collapsed||compact) ? 'auto' : (st.mode==='expanded' ? expandedH() : clamp(st.h))+'px');
+    $('#convo-collapse').textContent=collapsed ? 'Show' : 'Collapse';
+    $('#convo-collapse').setAttribute('aria-expanded',String(!collapsed));
+    $('#convo-expand').textContent=st.mode==='expanded' ? 'Restore' : 'Expand';
+    $('#convo-expand').setAttribute('aria-pressed',String(st.mode==='expanded'));
+    $('#convo-expand').hidden=collapsed;
+    sep.hidden=collapsed;
+    if(save){ revealed=false; try{ localStorage.setItem(KEY,JSON.stringify(st)); }catch(_){} }
+  }
+  // Show results without changing the saved choice (compact only; other modes already show them).
+  function reveal(){ if(st.mode==='compact' && !revealed){ revealed=true; apply(false); } }
+  // A task switch goes back to compact unless the operator chose a size.
+  function conceal(){ if(st.mode==='compact' && revealed){ revealed=false; apply(false); } }
+  $('#convo-collapse').onclick=()=>{ st.mode=st.mode==='collapsed' ? 'default' : 'collapsed'; apply(true); };
+  $('#convo-expand').onclick=()=>{ st.mode=st.mode==='expanded' ? 'default' : 'expanded'; apply(true); };
+  for(const id of ['record-search','ask-form']) $('#'+id).addEventListener('submit',reveal);
+  $('#record-source').addEventListener('change',reveal);
+  for(const id of ['record-more','record-back']) $('#'+id).addEventListener('click',reveal);
+  sep.addEventListener('pointerdown',e=>{
+    e.preventDefault();
+    try{ sep.setPointerCapture(e.pointerId); }catch(_){}
+    const move=ev=>{ st={h:clamp(window.innerHeight-ev.clientY),mode:'default'}; apply(false); };
+    const up=()=>{ sep.removeEventListener('pointermove',move); sep.removeEventListener('pointerup',up); apply(true); };
+    sep.addEventListener('pointermove',move); sep.addEventListener('pointerup',up);
+  });
+  sep.addEventListener('keydown',e=>{
+    if(e.key!=='ArrowUp' && e.key!=='ArrowDown') return;
+    e.preventDefault();
+    const cur=st.mode==='expanded' ? expandedH() : clamp(st.h);
+    st={h:clamp(cur+(e.key==='ArrowUp' ? 24 : -24)),mode:'default'};
+    apply(true);
+  });
+  window.addEventListener('resize',()=>apply(false));
+  apply(false);
+  return {apply, reveal, conceal};
+})();
+
+const calibration = createCalibration();
+
+let headersShown = null;
+function renderHeaders(list){
+  headersShown = list;
+  const box = $('#scope-headers');
+  if(!list.length){
+    box.innerHTML = '<p class="headers-none">No researcher headers configured. Live requests for this program carry only GHOST’s own User-Agent — confirm with the program policy whether an identification header is required.</p>';
+    return;
+  }
+  box.innerHTML = '<ul class="header-list">'+list.map(h=>`<li><code>${esc(h.name)}: ${esc(h.value)}</code></li>`).join('')+'</ul>';
+}
+$('#headers-edit').onclick=()=>{
+  if(!curTaskId) return;
+  $('#headers-input').value=(headersShown||[]).map(h=>h.name+': '+h.value).join('\n');
+  $('#headers-status').textContent='';
+  $('#headers-form').hidden=false; $('#headers-edit').hidden=true; $('#headers-input').focus();
+};
+$('#headers-cancel').onclick=()=>{ $('#headers-form').hidden=true; $('#headers-edit').hidden=false; };
+$('#headers-form').onsubmit=async e=>{
+  e.preventDefault();
+  const task=curTaskId, version=selection;
+  const headers=$('#headers-input').value.split('\n').map(x=>x.trim()).filter(Boolean);
+  const btn=e.target.querySelector('[type=submit]'); btn.disabled=true;
+  $('#headers-status').textContent='Saving…';
+  try{
+    const r=await fetch('/api/tasks/'+task+'/headers',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({headers})});
+    const res=await r.json().catch(()=>({}));
+    if(!r.ok) throw new Error(res.error||('HTTP '+r.status));
+    if(version!==selection) return;
+    renderHeaders(res.headers||[]);
+    $('#headers-form').hidden=true; $('#headers-edit').hidden=false;
+    $('#headers-status').textContent='';
+  }catch(err){ if(version===selection) $('#headers-status').textContent='Not saved: '+err.message; }
+  finally{ btn.disabled=false; }
+};
+
+function esc(s){return (s==null?'':String(s)).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+
+const inspector=createRecordInspector(id=>(snapshot?.nodes||[]).find(n=>n.id===id)?.state||'');
+const outputConsole=createTaskConsole(inspector, id=>(snapshot?.nodes||[]).find(n=>n.id===id)?.state||'');
+// Opening a record from anywhere (graph, Inspect event, finding links) shows its result
+// even while the conversation pane is compact.
+{ const openRecord=inspector.open; inspector.open=(kind,id)=>{ convoSize.reveal(); openRecord(kind,id); }; }
+const lineage=createLineageGraph($('#tree'),{
+  fetchEdges: async (taskId,exp)=>{
+    const r=await fetch('/api/tasks/'+taskId+'/edges?exp='+exp);
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    return (await r.json()).edges||[];
+  },
+  openNode: id=>inspector.open('nodes',id),
+});
+const runControl=createRunControl({
+  post: async (taskId,runMode)=>{
+    const response=await fetch('/api/tasks/'+taskId+'/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode:runMode||'step'})});
+    let body={};
+    try{ body=await response.json(); }catch(_){}
+    if(!response.ok) throw new Error(body.error||('HTTP '+response.status));
+    return body;
+  },
+  onChange: renderRun,
+});
+const workspace=createWorkspace(t=>{
+  if(curExp===t.exploration_id) return;
+  $('#tasks').value=t.exploration_id;
+  selectTask(t.exploration_id,t.id,t.company);
+},()=>snapshot,()=>refreshState(curExp,selection),{
+  openRecord:(source,id)=>inspector.open(source,id),
+  runView:()=>runControl.view(),
+  stop:()=>runControl.stop(),
+  showErrors:()=>{
+    $('#search').value=''; $('#worker-filter').value=''; $('#errors').checked=true;
+    $('#errors').dispatchEvent(new Event('change'));
+  },
+});
+
+$('#tasks').onchange=e=>{ const o=e.target.selectedOptions[0]; if(o&&+o.value) selectTask(+o.value, o.dataset.taskid, o.dataset.company); };
+window.addEventListener('popstate',()=>{
+  const exp=new URL(location.href).searchParams.get('exp');
+  const option=Array.from($('#tasks').options).find(o=>o.value===exp && !o.disabled);
+  if(option && +exp!==curExp){
+    $('#tasks').value=exp;
+    selectTask(+exp,option.dataset.taskid,option.dataset.company);
+  }
+});
+$('#runbtn').onclick=()=>$('#run-type').value==='recon' ? runControl.runSweep() : runControl.run(1);
+$('#run-n-btn').onclick=()=>runControl.run(+$('#run-n').value);
+$('#run-forever').onclick=()=>runControl.run(Infinity);
+$('#run-stop').onclick=()=>runControl.stop();
+$('#run-type').onchange=()=>renderRun(runControl.view());
+
+$('#newform').onsubmit=async e=>{
+  e.preventDefault(); $('#msg').textContent='';
+  const lines=id=>$(id).value.split('\n').map(s=>s.trim()).filter(Boolean);
+  const body={ name:$('#f_name').value.trim(), platform:$('#f_platform').value.trim(),
+    identity:programIdentity.intakeChoice(),
+    url:$('#f_url').value.trim(), policy:$('#f_policy').value.trim(),
+    in_scope:lines('#f_in'), out_scope:lines('#f_out'),
+    rules:lines('#f_rules'), headers:lines('#f_headers'), goal:$('#f_goal').value.trim() };
+  const submit=e.target.querySelector('[type=submit]');
+  submit.disabled=true;
+  try{
+    const r=await fetch('/api/intake',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const res=await r.json();
+    if(!r.ok) throw new Error(res.error||'HTTP '+r.status);
+    e.target.reset(); programIdentity.resetIntake(); $('#parseresult').replaceChildren();
+    try{ await loadTasks(res.ExplorationID); }
+    catch(err){ $('#msg').textContent='Task #'+res.TaskID+' created. Reload to refresh the task list.'; return; }
+    location.hash='scope';
+    $('#msg').textContent='Task #'+res.TaskID+' created. Review the saved boundary below.';
+  } catch(err){ $('#msg').textContent='Intake request failed · '+err.message; }
+  finally{ submit.disabled=false; }
+};
+
+function readFileAsText(file){
+  return new Promise((resolve,reject)=>{
+    if(!file){ resolve(''); return; }
+    const fr=new FileReader();
+    fr.onload=()=>resolve(fr.result); fr.onerror=()=>reject(fr.error);
+    fr.readAsText(file);
+  });
+}
+
+function mergeLines(id, add){
+  const ta=$(id);
+  const existing=ta.value.split('\n').map(s=>s.trim()).filter(Boolean);
+  const seen=new Set(existing.map(s=>s.toLowerCase()));
+  for(const v of add){ if(v && !seen.has(v.toLowerCase())){ existing.push(v); seen.add(v.toLowerCase()); } }
+  ta.value=existing.join('\n');
+}
+
+$('#parsebtn').onclick=async()=>{
+  const policy=$('#f_policy').value.trim();
+  const file=$('#f_csvfile').files[0];
+  if(!policy && !file){ $('#parseresult').innerHTML='<span class="warn">paste the policy text and/or choose the scope CSV first</span>'; return; }
+  let csv='';
+  try{ csv=await readFileAsText(file); }
+  catch(err){ $('#parseresult').innerHTML='<span class="warn">could not read the CSV file: '+esc(String(err))+'</span>'; return; }
+  $('#parsebtn').disabled=true;
+  let res;
+  try{
+    const r=await fetch('/api/intake/parse',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({policy,csv})});
+    res=await r.json();
+    if(!r.ok) throw new Error(res.error||'parse failed');
+  }catch(err){
+    $('#parsebtn').disabled=false;
+    $('#parseresult').innerHTML='<span class="warn">'+esc(String(err.message||err))+'</span>';
+    return;
+  }
+  $('#parsebtn').disabled=false;
+  mergeLines('#f_in', res.in_scope||[]);
+  let html='';
+  if((res.in_scope||[]).length) html+='<div class="ok">✓ added '+res.in_scope.length+' in-scope asset(s) from the CSV</div>';
+  if(res.skipped) html+='<div class="warn">'+res.skipped+' row(s) skipped (not eligible for submission)</div>';
+  if((res.unsupported||[]).length){
+    html+='<div class="warn">'+res.unsupported.length+' in-scope asset(s) GHOST cannot test yet (not web HTTP — kept here for your awareness, not added to In-scope):</div><ul>';
+    for(const u of res.unsupported) html+='<li>'+esc(u.Identifier)+' — '+esc(u.AssetType)+'</li>';
+    html+='</ul>';
+  }
+  if((res.suggested_rules||[]).length){
+    html+='<div class="rhead">SUGGESTED RULES FROM THE PASTED POLICY (checked = will be added; uncheck any you don\'t want)</div>';
+    for(const [i,s] of res.suggested_rules.entries()){
+      html+='<div class="sugg"><input type="checkbox" checked data-rule="'+esc(s.Rule)+'" id="sugg'+i+'">'+
+        '<label for="sugg'+i+'">'+esc(s.Rule)+'<div class="why">triggered by: "'+esc(s.Reason)+'"</div></label></div>';
+    }
+    html+='<button type="button" id="addsugg">+ Add checked rules</button>';
+  }
+  $('#parseresult').innerHTML=html;
+  const addBtn=$('#addsugg');
+  if(addBtn) addBtn.onclick=()=>{
+    const checked=[...document.querySelectorAll('#parseresult input[type=checkbox]:checked')].map(c=>c.dataset.rule);
+    mergeLines('#f_rules', checked);
+    addBtn.textContent='✓ added';
+    addBtn.disabled=true;
+  };
+};
+
+loadTasks().catch(err=>{ $('#msg').textContent=err.message; $('#task-list').textContent='Task list unavailable. Reload to retry.'; });
+</script>
+</body>
+</html>

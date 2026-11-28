@@ -1,0 +1,58 @@
+# Wolt (food delivery, DoorDash-owned) - HackerOne. Scope from exported CSV.
+# REP-BUILDING TARGET: Signal 1.0, Gold Standard Safe Harbor, 2h first response,
+# test entities provided, open customer registration, no AI/automation ban.
+#
+# The scope notes map the authz boundaries - this is a web2 authz/JWT/IDOR target,
+# squarely our harness (authz differ) + authflow.py (JWT). Hot leads straight from
+# the program:
+#   - ops.wolt.com: employee-only. "if you can show otherwise, that'll be very
+#     interesting" -> find ANY access as a regular user = authz bypass.
+#   - corporate/drive/merchant.wolt.com: regular-user JWT grants LIMITED access ->
+#     test for privilege escalation beyond "limited".
+#   - courier APIs: no courier accounts given; interacting without one = finding.
+#   - restaurant-api.wolt.com: users/orders/PRICES -> IDOR + business logic.
+#   - authentication.wolt.com: OAuth2/OIDC/JWT that grants cross-service access.
+#
+# PRODUCTION target (no testnet) -> targeted/gentle use, never bulk scanning.
+# Required header X-HackerOne-Research or the bounty is forfeit.
+# Use ONLY: your own self-registered customer accounts + the provided test
+# entities (user_id 670fa3e9ead6e49d65cc3614, venue_id 670e7897e3c56dcc5b5a0989).
+# Do NOT mass-create accounts/entities. Do NOT POST to the onboarding/lead endpoints below.
+name: wolt
+
+in_scope:
+  - authentication.wolt.com    # OAuth2/OIDC/JWT issuer (JWT forge/tamper, cross-service)
+  - restaurant-api.wolt.com     # main API: users/orders/prices (IDOR/business logic)
+  - corporate.wolt.com          # corp admin portal (privesc beyond "limited")
+  - drive.wolt.com              # delivery-partner admin portal (privesc)
+  - merchant.wolt.com           # store-manager portal (privesc)
+  - ops.wolt.com                # employee-only (any access = bypass; "very interesting")
+  - wolt.com                    # main web app + its APIs
+  - "*.wolt.com"                # wildcard - "anything else is fair game" (per program)
+
+out_of_scope:
+  # Explicitly ineligible .wolt.com subdomains (wildcard must NOT reach these):
+  - press.wolt.com
+  - links.wolt.com
+  - gettest.wolt.com
+  - blog.wolt.com                # WordPress-only, third-party hosted
+  - wolt.atlassian.net
+  # "Do NOT POST" endpoints (data forwarded to out-of-scope third parties):
+  - merchant.wolt.com/api/merchant-onboarding/merchant-admin/inbound-merchant
+  - merchant-onboarding-service.wolt.com/merchant-admin/inbound-merchant
+  - restaurant-api.wolt.com/v1/waw-api/corporate-leads
+  - wolt.com/en/wolt-for-work-contact-request
+  - merchant.wolt.com/app/partner-with-wolt
+  # Third-party form hosts linked from wolt.com:
+  - "*.pipedrive.com"
+  - "*.typeform.com"
+
+allowed_ports: [443]
+
+rate_limit_rps: 0.7            # production - keep it gentle, targeted; not bulk scanning
+
+automation_allowed: true      # no tooling ban in policy; keep TARGETED (authz differ, not sweeps)
+
+required_headers:
+  X-HackerOne-Research: "ghostshell"
+  User-Agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"

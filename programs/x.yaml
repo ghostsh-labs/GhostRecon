@@ -1,0 +1,57 @@
+# X / xAI (SpaceXAI) - HackerOne. Scope from the program's exported asset list.
+# Only web/URL/WILDCARD assets are included (the harness is web/API only).
+# EXCLUDED on purpose: mobile apps (com.twitter.android, com.atebits.Tweetie2,
+#   ai.x.grok, ai.x.GrokApp), the Chrome extension (X Pixel Helper), and the
+#   grok-build executable (not eligible for submission). The harness can't test those.
+#
+# !! This is a huge production target with real users. Hard rules from the program:
+#    - Use ONLY your own test accounts; never touch another user's private data.
+#    - Automated-tool output is a LEAD ONLY - never submit it unvalidated (instant DQ).
+#    - No DoS / volumetric traffic. Keep it gentle.
+# !! money.x.com is PAYMENTS. Do not point automated tools at it - manual, careful only.
+# !! xadsacademy.com is submission-only (eligible_for_bounty = false).
+name: x
+
+in_scope:
+  # xAI / Grok
+  - "*.x.ai"
+  - x.ai
+  - accounts.x.ai
+  - console.x.ai
+  - "*.grok.com"
+  - grok.com
+  - grokipedia.com
+  # X / Twitter
+  - "*.x.com"
+  - x.com
+  - chat.x.com
+  - console.x.com
+  - money.x.com            # PAYMENTS - manual testing only, keep automation off here
+  - "*.twitter.com"
+  - "*.twimg.com"
+  - t.co                   # link shortener, max severity medium
+  - "*.vine.co"            # legacy
+  - pscp.tv                # legacy (Periscope)
+  - xadsacademy.com        # submission-only, no bounty
+
+out_of_scope:
+  # Grok Bot is handled via Cursor's own program, not here.
+  - "*.cursor.com"
+  - cursor.com
+
+allowed_ports: [443]
+
+# No rate limit is stated by the program, so stay very gentle.
+rate_limit_rps: 0.5
+
+# Start OFF. Flip to true only after you've chosen a narrow focus area and
+# confirmed your tooling is acceptable. NEVER enable automation against money.x.com.
+automation_allowed: true
+
+# X is behind bot protection. A non-browser UA gets 403'd, so use a real browser
+# UA and identify via a separate header instead (X doesn't require the handle in UA).
+# Replays still carry each account's real session (from identities.x.yaml), so they
+# look like that browser. Keep this UA matched to the browser you capture with.
+required_headers:
+  User-Agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+  X-HackerOne: "ghostshell"

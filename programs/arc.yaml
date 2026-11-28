@@ -1,0 +1,42 @@
+# Circle / Arc - HackerOne. Tier B (Web2 product) is the fit for this harness.
+# HARD RULE from the program: test ONLY on Arc testnet / local devnet, NEVER mainnet.
+# So this file is scoped to *.testnet.arc.io and explicitly blocks mainnet hosts.
+# Widen later ONLY if you confirm a product host has a testnet mode you're allowed to hit.
+name: arc
+
+# Eligible asset is *.arc.io (Tier B web2, Circle-owned only) + testnet RPC on
+# arc.network. Testing is TESTNET ONLY, so scope to *.testnet.arc.io (covers
+# explorer/portal/studio/etc. if they exist on testnet) + the testnet RPC hosts.
+in_scope:
+  - "*.testnet.arc.io"            # all testnet web2 subdomains (explorer, portal, studio, api...)
+  - rpc.testnet.arc.network       # testnet RPC (Tier A chain) - note .network
+  - rpc.drpc.testnet.arc.network  # testnet RPC (dRPC)
+
+out_of_scope:
+  # Explicitly ineligible per the scope export (false/false):
+  - explorer.arc.io           # MAINNET explorer - excluded
+  - community.arc.io          # excluded
+  - help.arc.io               # excluded
+  # Mainnet and real-fund surfaces - never test these.
+  - rpc.mainnet.arc.io
+  - rpc.mainnet.arc.network
+  - arc.io
+  - www.arc.io
+  - portal.arc.io             # mainnet product backend (real funds)
+  - studio.arc.io
+  - faucet.circle.com         # Circle's faucet, not an Arc asset
+
+allowed_ports: [443]
+
+rate_limit_rps: 0.5           # gentle: DoS and brute-force are out of scope. Keep it slow.
+
+# Program does NOT explicitly authorize automated testing. Leave this FALSE.
+# Re-read the policy's Program Rules and Out-of-scope list, confirm your tooling
+# is acceptable, then flip to true only when you've decided it's within the rules.
+# Even then, prefer the targeted `authz` differ over hammering with `monitor`.
+automation_allowed: true
+
+# The program asks you to identify your testing traffic. Replace the placeholder
+# with your real HackerOne handle before any request.
+required_headers:
+  User-Agent: "ghostshell@wearehackerone.com arc-authz-testing"

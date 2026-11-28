@@ -1,0 +1,21 @@
+{
+  "_comment": "AUTHORIZATION GATE. GhostBounty refuses any target whose host is not matched here. Ships with a non-authorizing RFC-2606 placeholder (example.com). Replace program_name and in_scope_domains with an actual bug bounty program you are authorized to test, then run. Adding an asset here is you asserting you have permission to test it.",
+  "program_name": "EXAMPLE - replace with your authorized program",
+  "jurisdiction": "US-ONLY",
+  "in_scope_domains": [
+    "example.com",
+    "*.example.com"
+  ],
+  "out_of_scope_paths": [
+    "/admin",
+    "/internal",
+    "*/billing/*",
+    "*/account/delete*"
+  ],
+  "rate_limit_rules": {
+    "max_requests_per_minute": 30,
+    "min_seconds_between_requests": 2,
+    "respect_robots_txt": true,
+    "notes": "Honor the program's stated rate limits; these are a conservative floor, not a license to hit the ceiling."
+  }
+}
