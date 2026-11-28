@@ -6,6 +6,7 @@ import io
 import re
 from urllib.parse import urlsplit
 
+from .pivots import pivot_value
 from .scope import domain, ip, seed
 from .secrets import scrub
 
@@ -15,6 +16,9 @@ HASH = re.compile(r"[0-9a-f]{64}")
 
 
 def normalize(kind, value):
+    if kind in {"favicon_mmh3", "tls_spki_sha256", "tenant_id", "tls_certificate_sha256"}:
+        normalized = pivot_value(kind, value)
+        return (kind, normalized) if normalized is not None else None
     if not isinstance(value, str) or scrub(value) != value or "[redacted]" in value:
         return None
     try:
@@ -23,8 +27,6 @@ def normalize(kind, value):
                 return "ip", str(ip(value))
             except ValueError:
                 return "domain", domain(value)
-        if kind == "tls_certificate_sha256":
-            return (kind, value) if HASH.fullmatch(value) else None
         if kind in {"url", "url_reference"}:
             url = urlsplit(value)
             if (url.scheme in ({"http", "https"} if kind == "url_reference" else {"https"})
@@ -49,7 +51,8 @@ def indicators(source, facts):
     if not isinstance(facts, dict):
         return
     for key, kind in (("host", "host"), ("address", "ip"), ("ip", "ip"), ("asn", "asn"),
-                      ("certificate_sha256", "tls_certificate_sha256")):
+                      ("certificate_sha256", "tls_certificate_sha256"), ("tls_spki_sha256", "tls_spki_sha256"),
+                      ("favicon_mmh3", "favicon_mmh3"), ("tenant_id", "tenant_id")):
         if key in facts:
             yield kind, facts[key], ""
     for key, kind, notes in (("hostnames", "host", ""), ("asns", "asn", ""),
@@ -62,7 +65,7 @@ def indicators(source, facts):
     if source == "tls":
         yield from (("host", value, "Certificate SAN") for value in facts.get("sans", []))
     for item in facts.get("indicators", []):
-        if item["kind"] in {"domain", "ip", "asn", "ioc"}:
+        if item["kind"] in {"domain", "ip", "asn", "ioc", "url", "url_reference", "tls_certificate_sha256"}:
             yield item["kind"], item["value"], "Imported feed"
     record = facts.get("record_type")
     answers = facts.get("answers")

@@ -63,6 +63,8 @@ var (
 	labelPattern  = regexp.MustCompile("^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 	tldPattern    = regexp.MustCompile("^[a-z][a-z0-9-]*$")
 	hexPattern    = regexp.MustCompile("^[0-9a-f]{64}$")
+	tenantPattern = regexp.MustCompile("^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+	signedPattern = regexp.MustCompile("^-?[0-9]{1,10}$")
 	asnPattern    = regexp.MustCompile("^[0-9]{1,10}$")
 	owner         = "github:[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?"
 	orgPattern    = regexp.MustCompile("^" + owner + "$")
@@ -118,8 +120,19 @@ func Normalize(kind, value string) (string, bool) {
 		if err == nil && number > 0 {
 			return fmt.Sprintf("AS%d", number), true
 		}
-	case "tls_certificate_sha256":
+	case "tls_certificate_sha256", "tls_spki_sha256":
+		value = strings.ToLower(value)
 		return value, hexPattern.MatchString(value)
+	case "tenant_id":
+		value = strings.ToLower(value)
+		return value, tenantPattern.MatchString(value)
+	case "favicon_mmh3":
+		if signedPattern.MatchString(value) {
+			number, err := strconv.ParseInt(value, 10, 32)
+			if err == nil {
+				return strconv.FormatInt(number, 10), true
+			}
+		}
 	case "organization":
 		name := strings.ToLower(value)
 		return name, orgPattern.MatchString(name)

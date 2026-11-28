@@ -57,6 +57,9 @@ func TestNormalizeIndicators(t *testing.T) {
 		{"domain", "CDN.Example.test.", "cdn.example.test"}, {"ip", "::ffff:1.1.1.1", "1.1.1.1"},
 		{"cidr", "1.1.1.9/24", "1.1.1.0/24"}, {"asn", "AS00042", "AS42"},
 		{"repository", "github:OWNER/Repo", "github:owner/repo"},
+		{"favicon_mmh3", "-00042", "-42"},
+		{"tenant_id", "A4B463ED-1AA2-4B03-87C9-62C57A6B0C76", "a4b463ed-1aa2-4b03-87c9-62c57a6b0c76"},
+		{"tls_spki_sha256", strings.Repeat("A", 64), strings.Repeat("a", 64)},
 	} {
 		if result, ok := Normalize(c.kind, c.input); !ok || result != c.want {
 			t.Errorf("%s %s = %s (%v), wanted %s", c.kind, c.input, result, ok, c.want)

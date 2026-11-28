@@ -87,6 +87,8 @@ async function refresh() {
     name => catalog.get(name)?.title || name, persist, {
       inspector: document.querySelector("#inspector"),
       summary: document.querySelector("#graph-summary"),
+      search: document.querySelector("#graph-search"),
+      kind: document.querySelector("#graph-kind"),
       zoom: document.querySelector("#graph-zoom"),
       fit: document.querySelector("#fit"),
       reset: document.querySelector("#reset-layout")

@@ -59,7 +59,7 @@ python .\ghostrecon.py export-iocs --format json
 python .\ghostrecon.py export-iocs --format csv | Out-File -Encoding utf8 .\iocs.csv
 ~~~
 
-**probe** requires an active allow-list match for the named host. The existing CNAME and address checks run before direct connections. The probe requires a public destination IP and uses verified TLS on port 443. It records the certificate, root page and standard robots, sitemap and security metadata. State stores the digest of each exchange. Published in-scope staging and API references are evidence of what the source document lists. Admin, debug and API-documentation references enter triage as unverified, with reachability unchecked.
+**probe** requires an active allow-list match for the named host. The existing CNAME and address checks run before direct connections. The probe requires a public destination IP and uses verified TLS on port 443. It records the certificate, root page and standard robots, sitemap and security metadata, and favicon. State stores the digest of each exchange. Published in-scope staging and API references are evidence of what the source document lists. Admin, debug and API-documentation references enter triage as unverified, with reachability unchecked.
 
 **scan-github** uses the unauthenticated public GitHub API to inventory repositories and, for a user account, public gists. Forks are omitted by default, and the limit applies separately to each inventory. Use **scan-repo** for credential scanning of an authorized local checkout. [GitHub repository API](https://docs.github.com/en/rest/repos/repos) · [GitHub gist API](https://docs.github.com/en/rest/gists/gists)
 
@@ -103,5 +103,25 @@ Each named case keeps its metadata, scope, planner, exposures and canvas layout 
 A shared normalized indicator creates an overlap only when both cases have a confirmed artifact with an evidence digest. The alert lists both cases and both digests. CIDRs match by canonical prefix. Domains and subdomains match by normalized fully qualified name. The CLI stores alerts in **state/overlaps.json**. The Go dashboard rebuilds its local SQLite case index from the shared case files and queries the same indicators. [SQLite Go driver](https://pkg.go.dev/modernc.org/sqlite@v1.38.2)
 
 The dashboard case picker switches the displayed workspace. Click a box or overlap alert to inspect its evidence. Drag a box to save its position in that case. Drag the canvas to pan, use the wheel to zoom, and use **Fit** or **Reset layout** to return to a readable view.
+
+## Infrastructure pivots, run deltas and STIX
+
+~~~powershell
+python .\ghostrecon.py hash-artifact --favicon .\sample.ico --case campaign-alpha
+python .\ghostrecon.py hash-artifact --cert .\leaf.pem --case campaign-alpha
+python .\ghostrecon.py collect --tool tenant --target example.org --case client-edge
+Get-Content -Raw .\passive-dns.json | python .\ghostrecon.py collect --tool tenant --target example.org --stdin --case client-edge
+python .\ghostrecon.py diff --case client-edge
+python .\ghostrecon.py export-iocs --case campaign-alpha --format stix | Out-File -Encoding utf8 .\campaign.json
+python .\ghostrecon.py import-stix .\campaign.json --case client-edge
+~~~
+
+**hash-artifact** saves offline pivots from one favicon or one PEM/DER leaf certificate. Active **probe** derives the same pivots from scoped favicon GETs and verified TLS certificates. SHA-256 identifies the evidence bytes. The derived pivots include the signed favicon MurmurHash3, certificate SPKI SHA-256 and certificate serial. Cases can overlap on favicon hashes, SPKI hashes and Microsoft tenant GUIDs.
+
+**collect --tool tenant** reads Microsoft's public tenant metadata. With **--stdin**, it projects an offline DNS capture and uses no network. Provide a **records** array with **name**, **type**, and **value** for each TXT, MX, NS or CNAME. For absence evidence, include **queries** entries with **name**, **type**, and **status**, and a **resolution** object mapping captured CNAME destinations to their DNS result. Missing DMARC requires a recorded **NXDOMAIN** or **NODATA** response. Dangling candidates require a recorded **NXDOMAIN** for a known cloud alias. Candidates enter unverified triage. Verification strings contribute provider names only. [Microsoft OpenID Connect metadata](https://learn.microsoft.com/en-us/entra/identity-platform/v2-protocols-oidc)
+
+**diff** shows additions and changes from the latest successful collection relative to the preceding one. Repeated observations refresh **last_seen** and **run_id** while preserving the original observation and **first_seen**. Newly recorded evidence shows a **NEW** badge. Use the canvas kind and search filters to dim other nodes, the parent toggles to fold branches, and the inspector to copy a Markdown evidence note.
+
+**export-iocs --format stix** builds deterministic STIX 2.1 bundles with supported observables, single-value indicators and inferred relationship objects. **import-stix** records supported observables and single-value indicators as claims observed in the supplied bundle, with the bundle's SHA-256 digest. STIX support covers domain names, IPv4 and IPv6 addresses, HTTP(S) URLs, certificate hashes and ASNs. Other pivot types remain in JSON/CSV and case overlaps. [STIX 2.1 specification](https://docs.oasis-open.org/cti/stix/v2.1/stix-v2.1.pdf)
 
 Run **python -m pytest** from the repository root and **go test ./...** and **go vet ./...** from **ghost/**. The browser integration test uses Playwright Chromium when installed.

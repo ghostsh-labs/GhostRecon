@@ -32,7 +32,7 @@ func TestDashboardAssets(t *testing.T) {
 	host := "127.0.0.1:8787"
 	handler := New(&fixture{}, host)
 	for _, item := range []struct{ path, content string }{
-		{"/", "GhostRecon"}, {"/ui/dashboard.css", ".panel"}, {"/ui/workspace.js", "renderGraph"},
+		{"/", "GhostRecon"}, {"/", "graph-search"}, {"/", "graph-kind"}, {"/ui/dashboard.css", ".panel"}, {"/ui/workspace.js", "renderGraph"},
 		{"/ui/lineage-graph.js", "renderGraph"}, {"/ui/run-control.js", "bindRun"},
 		{"/ui/task-console.js", "renderFindings"},
 	} {

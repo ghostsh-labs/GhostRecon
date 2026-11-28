@@ -13,8 +13,8 @@ from .secrets import digest
 
 STATES = ("unverified", "confirmed_exposure", "remediated", "false_positive")
 PLANNER = {"version": 1, "seeds": {}, "pivots": {}, "artifacts": {}, "objectives": {}, "intent_updates": {}, "tasks": {},
-           "reasoning_checkpoint": {}}
-OPTIONAL_PLANNER = {"objectives", "intent_updates", "tasks", "reasoning_checkpoint"}
+           "reasoning_checkpoint": {}, "latest_run": {}}
+OPTIONAL_PLANNER = {"objectives", "intent_updates", "tasks", "reasoning_checkpoint", "latest_run"}
 FINDINGS = {"version": 1, "findings": {}}
 
 
@@ -79,6 +79,7 @@ class Investigation:
         self.planner_path = directory / "planner.json"
         self.findings_path = directory / ("exposures.json" if named else "findings.json")
         self.changed = False
+        self.run_id = None
         self.planner = load(self.planner_path, PLANNER)
         self.findings = load(self.findings_path, FINDINGS)
 
@@ -87,21 +88,28 @@ class Investigation:
 
     def record(self, collection, row):
         uid = digest(encoded(row))
-        if collection == "artifacts" and row.get("confidence") == "confirmed":
-            # Keep content IDs and dates stable across repeated observations.
-            previous = self.planner[collection].get(uid)
-            if previous is None:
-                self.planner[collection][uid] = {**row, "first_seen": datetime.now(timezone.utc).isoformat()}
-        else:
+        if collection != "artifacts":
             self.planner[collection][uid] = row
+            return uid
+        # Run metadata never participates in a content-addressed evidence ID.
+        timestamp = datetime.now(timezone.utc).isoformat()
+        artifact = self.planner[collection].setdefault(uid, {**row, "first_seen": timestamp, "last_seen": timestamp, "run_id": self.run_id})
+        if self.run_id:
+            artifact.setdefault("first_seen", timestamp)
+            artifact.update(last_seen=timestamp, run_id=self.run_id)
         return uid
 
     def finding(self, artifact, category):
         uid = digest(encoded([artifact, category]))
-        self.findings["findings"].setdefault(uid, {
+        timestamp = datetime.now(timezone.utc).isoformat()
+        row = self.findings["findings"].setdefault(uid, {
             "artifact": artifact, "category": category, "status": "unverified",
-            "ir_escalated": False, "history": [],
+            "ir_escalated": False, "history": [], "first_seen": timestamp, "last_seen": timestamp, "run_id": self.run_id,
         })
+        source_run = self.run_id or self.planner["artifacts"].get(artifact, {}).get("run_id")
+        if source_run:
+            row.setdefault("first_seen", timestamp)
+            row.update(last_seen=timestamp, run_id=source_run)
         return uid
 
     def triage(self, uid, status, escalate):

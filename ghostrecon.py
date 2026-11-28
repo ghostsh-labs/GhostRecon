@@ -11,8 +11,8 @@ import sys
 import time
 from pathlib import Path
 
-from harness import brief, cases, ioc_export, overlaps, planner_context, reasoning
-from harness.collectors import active_probe, github_leaks, github_remote, ioc_enrich, kali_wrappers
+from harness import brief, cases, ioc_export, overlaps, pivots, planner_context, reasoning, run_delta, stix
+from harness.collectors import active_probe, github_leaks, github_remote, ioc_enrich, kali_wrappers, tenant_passive
 from harness.recon import ACTIVE, DNS_TYPES, MAX_BYTES, PASSIVE, Network, clean_facts
 from harness.scope import Scope, endpoint, ip, seed
 from harness.secrets import credential_rows, digest, project_credentials, scrub
@@ -20,11 +20,15 @@ from harness.state import STATES, Investigation, lock
 
 ROOT = Path(__file__).resolve().parent
 KINDS = ("domain", "organization", "asn", "ip", "email", "ioc")
-CATEGORIES = ("leaked_credential", "exposed_service", "dangling_dns", "shadow_it", "infrastructure_link")
+CATEGORIES = ("leaked_credential", "exposed_service", "dangling_dns", "shadow_it", "infrastructure_link",
+              "weak_email_posture")
 FEEDS = ("passive_dns", "breach", "infrastructure", "organization")
 PASSIVE_KINDS = {source: info[2] for source, info in PASSIVE.items()} | {"ioc-enrich": {"domain", "ip"}}
 PLATFORMS = ("github", "gitlab", "gist", "local", "licensed_feed")
 QUESTIONS = {
+    "tenant": "What tenant and DNS posture are evidenced by the passive source?",
+    "hash-artifact": "What content pivots can be computed from the supplied local file?",
+    "import-stix": "What observable is asserted in the supplied STIX bundle?",
     **{f"import-{name}": f"What does the operator-supplied {name} evidence record?"
        for name in (*kali_wrappers.PASSIVE_TOOLS, "httpx", "nmap")},
     "probe": "What does the approved HTTPS host publish at the standard public paths?",
@@ -88,6 +92,13 @@ def register_parser():
     commands.add_parser("case-index", allow_abbrev=False)
     commands.add_parser("layout", allow_abbrev=False)
     commands.add_parser("overlaps", allow_abbrev=False)
+    commands.add_parser("diff", allow_abbrev=False)
+    stix_import = commands.add_parser("import-stix", allow_abbrev=False)
+    stix_import.add_argument("path", type=Path)
+    hasher = commands.add_parser("hash-artifact", allow_abbrev=False)
+    files = hasher.add_mutually_exclusive_group(required=True)
+    files.add_argument("--favicon", type=Path)
+    files.add_argument("--cert", type=Path)
     case = commands.add_parser("case", allow_abbrev=False)
     actions = case.add_subparsers(dest="case_command", required=True)
     create = actions.add_parser("create", allow_abbrev=False)
@@ -101,13 +112,13 @@ def register_parser():
     use.add_argument("slug")
     commands.add_parser("kali-check", allow_abbrev=False, help="check optional tool names on PATH")
     adapter = commands.add_parser("collect", allow_abbrev=False, help="collect or import evidence without a model")
-    adapter.add_argument("--tool", choices=(*kali_wrappers.PASSIVE_TOOLS, *kali_wrappers.ACTIVE_TOOLS), required=True)
+    adapter.add_argument("--tool", choices=(*kali_wrappers.PASSIVE_TOOLS, *kali_wrappers.ACTIVE_TOOLS, "tenant"), required=True)
     adapter.add_argument("--target", required=True)
     adapter.add_argument("--mode", choices=("passive", "active"), default="passive")
     adapter.add_argument("--stdin", action="store_true", help="import a reviewed tool output stream")
     commands.add_parser("report", allow_abbrev=False)
     export = commands.add_parser("export-iocs", allow_abbrev=False)
-    export.add_argument("--format", choices=("json", "csv"), default="json")
+    export.add_argument("--format", choices=("json", "csv", "stix"), default="json")
     probe = commands.add_parser("probe", allow_abbrev=False)
     probe.add_argument("--target", "--host", required=True)
     probe.add_argument("--mode", choices=("passive", "active"), default="passive")
@@ -130,7 +141,7 @@ def register_parser():
     triage.add_argument("--escalate", action="store_true")
     for command in ("collect", "scan-repo", "scan-github", "probe", "run", "report", "export-iocs",
                     "ingest-secrets", "ingest-intel", "infer", "status", "workspace", "layout", "overlaps",
-                    "finding", "triage", "plan"):
+                    "finding", "triage", "plan", "hash-artifact", "import-stix", "diff"):
         commands.choices[command].add_argument("--case", dest="case_slug", default=argparse.SUPPRESS)
     return parser
 
@@ -355,6 +366,8 @@ def collect_adapter(args, db, directory):
         if args.tool == "nmap":
             kali_wrappers.public_address(scope, value, ip(value))
 
+    if args.tool == "tenant":
+        return collect_tenant(args, db, directory, scope, value)
     if args.stdin:
         if args.tool == "dnsx":
             raise ValueError("DNS collection uses the guarded resolver")
@@ -378,6 +391,58 @@ def collect_adapter(args, db, directory):
     return result
 
 
+def collect_tenant(args, db, directory, scope, value):
+    edge = pivot(db, "domain", value, "tenant", "passive")
+    if not args.stdin:
+        network = Network(scope, "passive", rate_limit(directory))
+        facts, sha256, rows, platform = tenant_passive.provider(network, value)
+        result = observe(db, edge, platform, facts, sha256, rows)
+    else:
+        facts, sha256, candidates = tenant_passive.posture(read_stdin(), value, scope)
+        result = observe(db, edge, "passive-dns-import", facts, sha256)
+        for candidate in candidates:
+            artifact = db.record("artifacts", {"pivot": edge, "confidence": "inferred",
+                                              "related": result["artifact"], "relationship": "dns_posture_candidate",
+                                              "facts": candidate["facts"]})
+            result["findings"].append(db.finding(artifact, candidate["category"]))
+        result["findings"] = list(dict.fromkeys(result["findings"]))
+    db.save()
+    return result
+
+
+def read_local(path, limit=MAX_BYTES):
+    if not path.is_file():
+        raise ValueError("Expected a regular local evidence file")
+    with path.open("rb") as handle:
+        raw = handle.read(limit + 1)
+    if not raw or len(raw) > limit:
+        raise ValueError("Local evidence file is empty or exceeds the size limit")
+    return raw
+
+
+def hash_artifact(args, db):
+    raw = read_local(args.favicon or args.cert)
+    sha256 = digest(raw)
+    facts = ({"favicon_mmh3": pivots.mmh3_favicon_hash(raw)}
+             if args.favicon else pivots.certificate_pivots(raw))
+    edge = pivot(db, "artifact_file", sha256, "hash-artifact", "passive")
+    result = observe(db, edge, "local-file", facts, sha256)
+    db.save()
+    return {**result, **facts, "sha256_of_evidence": sha256}
+
+
+def import_stix(args, db):
+    raw = read_local(args.path, 4 * MAX_BYTES)
+    sha256 = digest(raw)
+    ids = []
+    for kind, value in stix.parse(raw):
+        edge = pivot(db, kind, value, "import-stix", "passive")
+        ids.append(observe(db, edge, "stix-2.1", {"indicators": [{"kind": kind, "value": value}]},
+                           sha256)["artifact"])
+    db.save()
+    return {"artifacts": ids, "sha256_of_evidence": sha256}
+
+
 def execute(args, db, directory):
     if args.command == "status":
         return db.snapshot()
@@ -389,7 +454,13 @@ def execute(args, db, directory):
         return probe_host(args, db, directory)
     if args.command == "scan-github":
         return github_inventory(args, db, directory)
+    if args.command == "hash-artifact":
+        return hash_artifact(args, db)
+    if args.command == "import-stix":
+        return import_stix(args, db)
     if args.command == "export-iocs":
+        if args.format == "stix":
+            return stix.bundle(db)
         rows = ioc_export.build(db)
         return ioc_export.encode_csv(rows) if args.format == "csv" else rows
     if args.command == "report":
@@ -430,6 +501,13 @@ def execute(args, db, directory):
     return result
 
 
+def is_collection(args):
+    if args.command == "run":
+        return not args.dry_run and bool(args.source or args.task)
+    return args.command in {"collect", "probe", "scan-repo", "scan-github", "ingest-secrets",
+                            "ingest-intel", "hash-artifact", "import-stix"}
+
+
 def dispatch(args):
     base = args.state_dir.resolve()
     default_cases = ROOT / "cases" if base == ROOT / "state" else base / "cases"
@@ -457,6 +535,8 @@ def dispatch(args):
     directory = catalog.directory(slug) if named else base
     with lock(directory):
         db = Investigation(directory, named=named)
+        if args.command == "diff":
+            return run_delta.describe(db, overlaps.for_case(catalog, slug) if named else [])
         if args.command == "workspace":
             return {**db.snapshot(), "case_slug": slug if named else "legacy",
                     "layout": cases.read(directory / "layout.json", {})}
@@ -465,7 +545,13 @@ def dispatch(args):
             if named:
                 catalog.touch(slug)
             return layout
+        collection = run_delta.Collection(db, cases.stamp()) if is_collection(args) else None
+        if collection:
+            db.run_id = collection.id
         result = execute(args, db, directory)
+        if collection and db.changed:
+            collection.finish(db, cases.stamp(), overlaps.for_case(catalog, slug) if named else [])
+            db.save()
         if named and db.changed:
             catalog.touch(slug)
     if named and db.changed:

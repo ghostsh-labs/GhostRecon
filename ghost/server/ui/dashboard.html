@@ -43,6 +43,14 @@
           <div><h3 id="graph-heading">Intelligence graph</h3><p id="graph-summary"></p></div>
           <div class="toolbar"><button id="fit" type="button">Fit</button><button id="reset-layout" type="button">Reset layout</button></div>
         </header>
+        <div class="graph-filters">
+          <label for="graph-search">Search nodes</label><input id="graph-search" type="search" placeholder="Indicator or evidence">
+          <label for="graph-kind">Node kind</label>
+          <select id="graph-kind">
+            <option value="">All kinds</option><option>NEW</option><option>SEED</option><option>INTENT</option>
+            <option>CONFIRMED</option><option>INFERRED</option><option>EXPOSURE</option><option>OVERLAP</option>
+          </select>
+        </div>
         <div id="graph" class="graph" aria-label="Investigation flow canvas"></div>
         <footer class="graph-footer"><span>Drag to move or pan · Scroll to zoom</span><output id="graph-zoom" aria-label="Zoom level">100%</output></footer>
       </section>

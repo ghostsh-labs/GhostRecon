@@ -6,6 +6,7 @@ import re
 from urllib.parse import urljoin, urlsplit
 from xml.etree import ElementTree
 
+from ..pivots import certificate_pivots, mmh3_favicon_hash
 from ..recon import clean_facts, http_technologies, observation
 from ..scope import domain, endpoint, ip
 from ..secrets import detect, digest
@@ -94,9 +95,10 @@ def tls_observation(network, host, address):
     names = sorted({name for name in sans if not name.startswith("*.") and name != host
                     and network.scope.includes(name) and not network.scope.excluded(name)})
     sha256 = digest(der)
-    fields = {"host": host, "address": str(address), "certificate_sha256": sha256, "tls_version": version,
+    fields = {"host": host, "address": str(address), "tls_version": version,
               "sans": sorted(set(sans))[:100], "hostnames": names[:100], "not_after": cert.get("notAfter", ""),
               "subject": list(cert.get("subject", ())), "issuer": list(cert.get("issuer", ()))}
+    fields.update(certificate_pivots(der))
     identities = [value for key in ("subject", "issuer") for group in fields[key] for _, value in group]
     known = [value for _, value in detect("\n".join(identities))]
     return clean_facts(fields, known), sha256, [], host
@@ -108,7 +110,7 @@ def collect(network, host):
     if not address.is_global:
         raise ValueError("Probe requires a public destination IP")
     yield tls_observation(network, host, address)
-    for path in ("/", *METADATA):
+    for path in ("/", *METADATA, "/favicon.ico"):
         network.scope.require_address(host, address)
         exchange = network.request(host, address, "GET", path)
         status, headers, body = exchange
@@ -121,6 +123,11 @@ def collect(network, host):
                 title = Title()
                 title.feed(body.decode("utf-8", errors="replace"))
                 facts["title"] = "".join(title.text)
+        elif path == "/favicon.ico":
+            image = any(key.lower() == "content-type" and value.lower().startswith("image/") for key, value in headers)
+            icon_format = body.startswith((b"\x00\x00\x01\x00", b"\x89PNG\r\n\x1a\n"))
+            if 200 <= status < 300 and body and (image or icon_format):
+                facts["favicon_mmh3"] = mmh3_favicon_hash(body)
         elif 200 <= status < 300:
             facts["hostnames"], facts["url_references"] = references(network, host, path, body)
         masked, digest_value, rows, source = observation(host, exchange, facts)

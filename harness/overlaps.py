@@ -15,6 +15,8 @@ REPO = r"[a-z0-9_.-]{1,100}"
 
 
 def canonical(kind, value):
+    if kind in {"favicon_mmh3", "tls_spki_sha256", "tenant_id", "tls_certificate_sha256"}:
+        return normalize(kind, value)
     if not isinstance(value, str) or scrub(value) != value or "[redacted]" in value:
         return None
     if kind == "cidr":
@@ -106,6 +108,11 @@ def build_index(catalog):
         planner = load(catalog.directory(slug) / "planner.json", PLANNER)
         rows.extend(case_rows(slug, planner))
     return {"cases": cases, "indicators": rows}
+
+
+def for_case(catalog, slug):
+    return [row for row in correlate(build_index(catalog)["indicators"])
+            if slug in {row["left_case"], row["right_case"]}]
 
 
 def refresh(catalog):

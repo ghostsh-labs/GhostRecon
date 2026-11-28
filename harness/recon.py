@@ -53,7 +53,8 @@ class Network:
 
     def provider_address(self, host, subject):
         zone = {"web.archive.org": "archive.org", "stat.ripe.net": "ripe.net",
-                "api.github.com": "github.com", "internetdb.shodan.io": "shodan.io"}.get(host, host)
+                "api.github.com": "github.com", "internetdb.shodan.io": "shodan.io",
+                "login.microsoftonline.com": "microsoftonline.com"}.get(host, host)
         if (subject == zone or subject.endswith("." + zone) or self.scope.includes(host)
                 or self.scope.excluded(host)):
             raise ValueError("OSINT provider overlaps investigation scope")

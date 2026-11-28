@@ -66,7 +66,10 @@ def test_probe_blocks_excluded_and_nonpublic_dns_answers(case, monkeypatch, reco
 
 def test_probe_projects_only_scoped_references_and_masks_evidence(case, monkeypatch, capsys):
     body = b"<title>Service homepage</title><p>password=fixture-unmasked-secret</p>"
-    cert = b"simulated DER"
+    spki = bytes.fromhex("30063000030200aa")
+    tbs = bytes.fromhex("020101") + bytes.fromhex("3000") * 4 + spki
+    structure = bytes((0x30, len(tbs))) + tbs + bytes.fromhex("3000030200aa")
+    cert = bytes((0x30, len(structure))) + structure
     response = (200, [("Server", "nginx"), ("X-Powered-By", "express fixture-unmasked-secret")], body)
     calls = []
 
@@ -112,6 +115,7 @@ def test_probe_projects_only_scoped_references_and_masks_evidence(case, monkeypa
             "/sitemap.xml": (200, [], b"<urlset><url><loc>https://stage.example.test/api</loc></url>"
                              b"<url><loc>https://outside.test/swagger</loc></url></urlset>"),
             "/.well-known/security.txt": (302, [("Location", "https://outside.test/")], b""),
+            "/favicon.ico": (200, [("Content-Type", "image/x-icon")], b"fixture-icon"),
         }[path]
 
     monkeypatch.setattr(recon, "PinnedHTTPS", HTTPS)
@@ -120,10 +124,13 @@ def test_probe_projects_only_scoped_references_and_masks_evidence(case, monkeypa
     result = json.loads(capsys.readouterr().out)
     db = Investigation(case)
     observations = [db.planner["artifacts"][uid] for uid in result["artifacts"]]
-    assert calls == ["TLS", "/", "/robots.txt", "/sitemap.xml", "/.well-known/security.txt"]
+    assert calls == ["TLS", "/", "/robots.txt", "/sitemap.xml", "/.well-known/security.txt", "/favicon.ico"]
     assert observations[0]["facts"]["hostnames"] == ["stage.example.test"]
     assert observations[0]["facts"]["issuer"] == [[["commonName", "Sample CA"]]]
     assert observations[0]["sha256_of_evidence"] == digest(cert)
+    assert observations[0]["facts"]["tls_spki_sha256"] == digest(spki)
+    assert observations[0]["facts"]["serial_number"] == "1"
+    assert type(observations[-1]["facts"]["favicon_mmh3"]) is int
     assert observations[1]["facts"]["headers"]["server"] == "nginx"
     assert observations[1]["facts"]["headers"]["x-powered-by"] == "express [redacted]"
     assert observations[1]["facts"]["title"] == "Service homepage"

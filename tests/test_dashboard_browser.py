@@ -35,6 +35,7 @@ def test_case_canvas_drag_reload_and_overlap_panel(tmp_path):
                     pytest.skip("Install Playwright Chromium for the browser integration test")
                 browser = automation.chromium.launch()
                 page = browser.new_page(viewport={"width": 1420, "height": 950})
+                page.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=host)
                 errors = []
                 page.on("pageerror", lambda error: errors.append(str(error)))
                 page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
@@ -44,6 +45,22 @@ def test_case_canvas_drag_reload_and_overlap_panel(tmp_path):
                 assert page.locator('[data-kind="OVERLAP"]').count() == 1
                 assert page.locator("#overlap-count").inner_text() == "1"
                 assert page.locator(".flow-label").all_text_contents() == ["spawns", "yields", "overlaps_with"]
+                confirmed = page.locator('[data-kind="CONFIRMED"]')
+                assert confirmed.locator(".node-new").inner_text() == "NEW"
+                page.locator("#graph-kind").select_option("NEW")
+                assert seed.evaluate("(box) => box.classList.contains('dimmed')")
+                assert not confirmed.evaluate("(box) => box.classList.contains('dimmed')")
+                assert page.locator(".flow-line:not(.collapsed-edge)").count() == 3
+                page.locator("#graph-kind").select_option("")
+                page.locator("#graph-search").fill("absent-fixture")
+                assert page.locator(".graph-node.dimmed").count() == 4
+                page.locator("#graph-search").fill("")
+                intent = page.locator('[data-kind="INTENT"]')
+                intent.get_by_role("button", name="Collapse children").click()
+                assert not confirmed.is_visible()
+                assert intent.locator(".node-count").inner_text() == "+1 children"
+                intent.get_by_role("button", name="Expand children").click()
+                assert confirmed.is_visible()
 
                 line = page.locator(".flow-line").first
                 old_curve = line.get_attribute("d")
@@ -66,6 +83,10 @@ def test_case_canvas_drag_reload_and_overlap_panel(tmp_path):
 
                 page.locator("#overlaps button").click()
                 assert "left_evidence_sha256" in page.locator("#inspector").inner_text()
+                page.get_by_role("button", name="Copy Obsidian Note").click()
+                playwright.expect(page.get_by_text("Copied to clipboard.")).to_be_visible()
+                clipboard = page.evaluate("navigator.clipboard.readText()")
+                assert "cdn.example.test" in clipboard and "Overlap:" in clipboard
                 page.locator("#case-select").select_option("client")
                 playwright.expect(page.locator("#case-title")).to_have_text("client")
                 assert page.locator("#overlap-count").inner_text() == "1"
