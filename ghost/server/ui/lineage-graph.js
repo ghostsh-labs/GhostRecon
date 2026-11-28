@@ -1,7 +1,8 @@
 
 const NS = "http://www.w3.org/2000/svg";
-const WIDTH = 218;
-const HEIGHT = 88;
+const WIDTH = 224;
+const HEIGHT = 120;
+const GRID_SIZE = 22;
 
 export function node(tag, text) {
   const element = document.createElement(tag);
@@ -19,9 +20,9 @@ function graphData(state, overlaps, caseName) {
   const cards = new Map();
   const links = [];
   const lanes = [0, 0, 0, 0];
-  function add(id, kind, title, meta, detail, lane) {
-    const position = {x: 28 + 310 * lane, y: 28 + 110 * lanes[lane]++};
-    cards.set(id, {id, kind, title, meta, detail, auto: position, ...position, ...state.layout?.[id]});
+  function add(id, kind, title, meta, detail, lane, digest) {
+    const position = {x: GRID_SIZE + 314 * lane, y: GRID_SIZE + 148 * lanes[lane]++};
+    cards.set(id, {id, kind, title, meta, detail, digest, auto: position, ...position, ...state.layout?.[id]});
   }
   const planner = state.planner;
   for (const [id, item] of Object.entries(planner.seeds)) add(id, "SEED", item.value, item.kind, item, 0);
@@ -36,19 +37,24 @@ function graphData(state, overlaps, caseName) {
       (facts.favicon_mmh3 !== undefined ? "Favicon " + facts.favicon_mmh3 : "") || facts.host || facts.ip || facts.url_reference ||
       facts.hostnames?.[0] || (Array.isArray(facts) && typeof facts[0] === "string" ? facts[0] : "") ||
       item.relationship || item.source_platform || "Analyst correlation";
-    const mark = item.sha256_of_evidence ? "SHA-256 " + item.sha256_of_evidence.slice(0, 12) : "Analyst inference";
-    add(id, item.confidence.toUpperCase(), title, mark, item, 2);
+    const detail = [item.source_platform || planner.pivots[item.pivot]?.source,
+      facts.asn, Number.isInteger(facts.http_status) ? "HTTP " + facts.http_status : "",
+      Array.isArray(facts.ports) && facts.ports.length ? facts.ports.length + " ports" : ""].filter(Boolean);
+    add(id, item.confidence.toUpperCase(), title, detail.join(" · ") || "Analyst inference",
+      item, 2, item.sha256_of_evidence);
     links.push([item.pivot, id, "yields"]);
     if (item.related) links.push([item.related, id, "resolves_to"]);
   }
   for (const [id, item] of Object.entries(state.findings)) {
-    add(id, "EXPOSURE", item.category.replaceAll("_", " "), item.status, item, 3);
+    add(id, "EXPOSURE", item.category.replaceAll("_", " "), item.status.replaceAll("_", " "), item, 3,
+      planner.artifacts[item.artifact]?.sha256_of_evidence);
     links.push([item.artifact, id, "yields"]);
   }
   for (const item of overlaps) {
     const left = item.left_case === state.case_slug;
     const other = left ? item.right_case : item.left_case;
-    add(item.id, "OVERLAP", item.indicator_value, caseName(other), item, 3);
+    add(item.id, "OVERLAP", item.indicator_value, caseName(other), item, 3,
+      left ? item.left_evidence_sha256 : item.right_evidence_sha256);
     links.push([left ? item.left_artifact : item.right_artifact, item.id, "overlaps_with"]);
   }
   return {cards, links};
@@ -56,20 +62,27 @@ function graphData(state, overlaps, caseName) {
 
 export function renderGraph(container, state, overlaps, caseName, save, controls) {
   const {cards, links} = graphData(state, overlaps, caseName);
+  const grid = node("div");
+  grid.className = "graph-grid";
   const world = node("div");
   world.className = "graph-world";
   const edges = svg("svg", {"class": "graph-edges", "aria-hidden": "true", width: 1, height: 1});
   const defs = svg("defs");
-  const arrow = svg("marker", {id: "flow-arrow", markerWidth: 8, markerHeight: 8, refX: 7, refY: 4, orient: "auto"});
-  arrow.append(svg("path", {d: "M0 0 L8 4 L0 8 z", "class": "flow-arrow"}));
-  defs.append(arrow);
+  for (const [id, style] of [["flow-arrow", "flow-arrow"], ["flow-arrow-active", "flow-arrow-active"]]) {
+    const arrow = svg("marker", {id, markerWidth: 9, markerHeight: 8, markerUnits: "userSpaceOnUse",
+      refX: 9, refY: 4, orient: "auto"});
+    arrow.append(svg("path", {d: "M0 0 L9 4 L0 8 Z", "class": style}));
+    defs.append(arrow);
+  }
   edges.append(defs);
   world.append(edges);
-  container.replaceChildren(world);
+  container.replaceChildren(grid, world);
   controls.summary.textContent = cards.size + " nodes · " + links.length + " connections";
   controls.inspector.replaceChildren(node("p", "Select a box to inspect its evidence."));
   controls.fit.disabled = !cards.size;
   controls.reset.disabled = !cards.size;
+  controls.zoomIn.disabled = !cards.size;
+  controls.zoomOut.disabled = !cards.size;
   if (!cards.size) {
     const empty = node("p", "Run a pivot or import evidence to start the graph.");
     empty.className = "graph-empty";
@@ -79,15 +92,24 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
   let selected;
   let view = {x: 0, y: 0, zoom: 1};
   let activity;
+  let hover;
+  let frame = 0;
+  let minimumZoom = .15;
+  const buttons = [...controls.filters.querySelectorAll("button[data-filter]")];
+  let kind = buttons.find(button => button.getAttribute("aria-pressed") === "true")?.dataset.filter || "";
   const connections = new Map();
   const children = new Map();
   const collapsed = new Set();
   const flow = [];
   const drawTransform = () => {
     world.style.transform = "translate(" + view.x + "px," + view.y + "px) scale(" + view.zoom + ")";
+    const spacing = GRID_SIZE * view.zoom;
+    grid.style.backgroundSize = spacing + "px " + spacing + "px";
+    grid.style.backgroundPosition = view.x + "px " + view.y + "px";
     controls.zoom.textContent = Math.round(view.zoom * 100) + "%";
   };
   const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+  const canvasHeight = () => Math.max(100, container.clientHeight - controls.hud.offsetHeight - 20);
   function fit() {
     if (!cards.size) return;
     let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
@@ -98,10 +120,12 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
       right = Math.max(right, item.x + WIDTH);
       bottom = Math.max(bottom, item.y + HEIGHT);
     }
+    const height = canvasHeight();
     view.zoom = clamp(Math.min((container.clientWidth - 48) / (right - left),
-      (container.clientHeight - 48) / (bottom - top)), 0.15, 1);
+      (height - 30) / (bottom - top)), .001, 1);
+    minimumZoom = Math.min(.15, view.zoom);
     view.x = (container.clientWidth - (left + right) * view.zoom) / 2;
-    view.y = (container.clientHeight - (top + bottom) * view.zoom) / 2;
+    view.y = (height - (top + bottom) * view.zoom) / 2;
     drawTransform();
   }
   function descendants(id) {
@@ -117,7 +141,6 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
   }
   function visibility() {
     const term = controls.search.value.trim().toLowerCase();
-    const kind = controls.kind.value;
     const hidden = new Set();
     for (const id of collapsed) for (const child of descendants(id)) hidden.add(child);
     for (const item of cards.values()) {
@@ -130,12 +153,32 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
         item.toggle.setAttribute("aria-expanded", String(open));
         item.toggle.setAttribute("aria-label", open ? "Collapse children" : "Expand children");
         item.count.hidden = open;
+        item.footerDetail.hidden = !open;
       }
     }
     for (const edge of flow) {
       const invisible = hidden.has(edge.from.id) || hidden.has(edge.to.id);
-      edge.line.classList.toggle("collapsed-edge", invisible);
-      edge.label.classList.toggle("collapsed-edge", invisible);
+      edge.group.classList.toggle("collapsed-edge", invisible);
+    }
+  }
+  function highlight() {
+    const active = hover || selected;
+    const linked = new Set(active ? connections.get(active.id) : []);
+    const neighbors = new Set();
+    for (const edge of linked) {
+      neighbors.add(edge.from);
+      neighbors.add(edge.to);
+    }
+    for (const item of cards.values()) {
+      item.element.classList.toggle("is-focus", item === active);
+      item.element.classList.toggle("is-linked", item !== active && neighbors.has(item));
+      item.element.classList.toggle("context-dim", Boolean(active) && item !== active && !neighbors.has(item));
+    }
+    for (const edge of flow) {
+      const related = linked.has(edge);
+      edge.group.classList.toggle("is-linked", related);
+      edge.group.classList.toggle("is-muted", Boolean(active) && !related);
+      edge.line.setAttribute("marker-end", related ? "url(#flow-arrow-active)" : "url(#flow-arrow)");
     }
   }
   function note(item) {
@@ -173,6 +216,7 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
     selected = item;
     item.element.dataset.selected = "true";
     item.button.setAttribute("aria-pressed", "true");
+    highlight();
     const copy = node("button", "Copy Obsidian Note");
     copy.type = "button";
     copy.className = "copy-note";
@@ -190,24 +234,18 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
       copy, notice, node("pre", JSON.stringify(item.detail, null, 2)));
     if (reveal) {
       view.x = container.clientWidth / 2 - (item.x + WIDTH / 2) * view.zoom;
-      view.y = container.clientHeight / 2 - (item.y + HEIGHT / 2) * view.zoom;
+      view.y = canvasHeight() / 2 - (item.y + HEIGHT / 2) * view.zoom;
       drawTransform();
     }
   }
-  function drawEdge({from, to, line, label}) {
-    const sameLane = Math.abs(from.x - to.x) < WIDTH;
-    const forward = from.x <= to.x;
-    const x1 = from.x + (sameLane || forward ? WIDTH : 0);
+  function drawEdge({from, to, line, pill}) {
+    const start = from.x + WIDTH;
+    const end = to.x;
     const y1 = from.y + HEIGHT / 2;
-    const x2 = to.x + (sameLane || !forward ? WIDTH : 0);
     const y2 = to.y + HEIGHT / 2;
-    const bend = Math.max(32, Math.abs(x2 - x1) * .47) * (forward ? 1 : -1);
-    const outside = Math.max(x1, x2) + 104;
-    const control1 = sameLane ? outside : x1 + bend;
-    const control2 = sameLane ? outside : x2 - bend;
-    line.setAttribute("d", ["M", x1, y1, "C", control1, y1, control2, y2, x2, y2].join(" "));
-    label.setAttribute("x", sameLane ? outside : (x1 + x2) / 2);
-    label.setAttribute("y", (y1 + y2) / 2 - 8);
+    const bend = Math.max(44, Math.abs(end - start) * .55);
+    line.setAttribute("d", ["M", start, y1, "C", start + bend, y1, end - bend, y2, end, y2].join(" "));
+    pill.setAttribute("transform", "translate(" + ((start + end) / 2) + " " + ((y1 + y2) / 2 - 11) + ")");
   }
   function place(item) {
     item.element.style.left = item.x + "px";
@@ -219,8 +257,13 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
     const line = svg("path", {"class": "flow-line", "marker-end": "url(#flow-arrow)"});
     const label = svg("text", {"class": "flow-label"});
     label.textContent = text;
-    edges.append(line, label);
-    const edge = {from: cards.get(from), to: cards.get(to), line, label};
+    const width = text.length * 6 + 16;
+    const pill = svg("g");
+    pill.append(svg("rect", {"class": "flow-label-bg", x: -width / 2, y: -8, width, height: 16, rx: 4}), label);
+    const group = svg("g", {"class": "flow-edge"});
+    group.append(line, pill);
+    edges.append(group);
+    const edge = {from: cards.get(from), to: cards.get(to), group, line, pill};
     flow.push(edge);
     if (text === "spawns" || text === "yields" || text === "overlaps_with") {
       if (!children.has(from)) children.set(from, []);
@@ -237,24 +280,44 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
     element.dataset.nodeId = item.id;
     element.dataset.kind = item.kind;
     element.dataset.selected = "false";
-    item.search = (item.title + " " + item.meta + " " + JSON.stringify(item.detail)).toLowerCase();
+    item.search = [item.kind, item.title, item.meta, JSON.stringify(item.detail)].join(" ").toLowerCase();
     const selectButton = node("button");
     selectButton.type = "button";
     selectButton.className = "node-select";
     selectButton.setAttribute("aria-label", item.kind + " " + item.title);
     selectButton.setAttribute("aria-pressed", "false");
     item.button = selectButton;
-    for (const [className, value] of [["node-kind", item.kind], ["node-title", item.title], ["node-meta", item.meta]]) {
-      const field = node(className === "node-title" ? "strong" : "span", value);
-      field.className = className;
-      selectButton.append(field);
+    const header = node("span");
+    header.className = "node-header";
+    const badge = node("span", item.kind);
+    badge.className = "node-kind";
+    header.append(badge);
+    if (item.detail.is_new) {
+      const fresh = node("span", "NEW");
+      fresh.className = "node-new";
+      header.append(fresh);
     }
+    const body = node("span");
+    body.className = "node-body";
+    const title = node("strong", item.title);
+    title.className = "node-title";
+    const secondary = node("span", item.meta);
+    secondary.className = "node-secondary";
+    body.append(title, secondary);
+    const footer = node("span");
+    footer.className = "node-footer";
+    item.footerDetail = node("span", item.digest ? "sha256:" + item.digest.slice(0, 8) + "…" : "No evidence digest");
+    item.footerDetail.className = "node-digest";
+    if (item.digest) item.footerDetail.title = item.digest;
+    footer.append(item.footerDetail);
+    selectButton.append(header, body, footer);
     selectButton.onclick = event => { if (!event.detail) select(item.id, true); };
     element.append(selectButton);
-    if (item.detail.is_new) {
-      const badge = node("span", "NEW");
-      badge.className = "node-new";
-      element.append(badge);
+    for (const side of ["input", "output"]) {
+      const port = node("span");
+      port.className = "node-port node-port-" + side;
+      port.setAttribute("aria-hidden", "true");
+      element.append(port);
     }
     if (["SEED", "INTENT"].includes(item.kind) && children.has(item.id)) {
       item.toggle = node("button");
@@ -266,64 +329,120 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
         visibility();
       };
       const leafCount = [...descendants(item.id)].filter(id => !children.has(id)).length;
-      item.count = node("span", "+" + leafCount + " children");
+      item.count = node("span", "+" + leafCount + " hidden");
       item.count.className = "node-count";
-      element.append(item.toggle, item.count);
+      footer.append(item.count);
+      element.append(item.toggle);
     }
     item.element = element;
     world.append(element);
     place(item);
   }
+  function boxAt(target) {
+    return target instanceof Element ? cards.get(target.closest(".graph-node")?.dataset.nodeId) : undefined;
+  }
+  function hoverCard(card) {
+    if (hover === card) return;
+    hover = card;
+    highlight();
+  }
+  container.onpointerover = event => { if (!activity) hoverCard(boxAt(event.target)); };
+  container.onpointerout = event => { if (!activity) hoverCard(boxAt(event.relatedTarget)); };
   container.onpointerdown = event => {
     if (event.button !== 0 || activity || event.target.closest(".node-toggle")) return;
-    const card = cards.get(event.target.closest(".graph-node")?.dataset.nodeId);
+    const card = boxAt(event.target);
     activity = {card, downX: event.clientX, downY: event.clientY, left: card?.x ?? view.x,
-      top: card?.y ?? view.y, moved: false, pointer: event.pointerId};
+      top: card?.y ?? view.y, dx: 0, dy: 0, moved: false, pointer: event.pointerId};
     container.setPointerCapture(event.pointerId);
   };
+  function paintDrag() {
+    frame = 0;
+    if (!activity?.moved) return;
+    const {card, left, top, dx, dy} = activity;
+    if (card) {
+      card.x = clamp(left + dx / view.zoom, -100000, 100000);
+      card.y = clamp(top + dy / view.zoom, -100000, 100000);
+      card.element.style.translate = (card.x - left) + "px " + (card.y - top) + "px";
+      for (const edge of connections.get(card.id) || []) drawEdge(edge);
+    } else {
+      view.x = left + dx;
+      view.y = top + dy;
+      drawTransform();
+    }
+  }
   container.onpointermove = event => {
     if (!activity || activity.pointer !== event.pointerId) return;
     const dx = event.clientX - activity.downX;
     const dy = event.clientY - activity.downY;
     if (!activity.moved && Math.hypot(dx, dy) < 4) return;
+    if (!activity.moved) activity.card?.element.classList.add("dragging");
     activity.moved = true;
-    const item = activity.card;
-    if (item) {
-      item.element.classList.add("dragging");
-      item.x = clamp(activity.left + dx / view.zoom, -100000, 100000);
-      item.y = clamp(activity.top + dy / view.zoom, -100000, 100000);
-      place(item);
-    } else {
-      view.x = activity.left + dx;
-      view.y = activity.top + dy;
-      drawTransform();
-    }
+    activity.dx = dx;
+    activity.dy = dy;
+    if (!frame) frame = requestAnimationFrame(paintDrag);
   };
   function finish(event) {
     if (!activity || activity.pointer !== event.pointerId) return;
-    const {card, moved} = activity;
+    const {card, moved, left, top} = activity;
+    const completed = event.type === "pointerup";
+    if (frame) cancelAnimationFrame(frame);
+    frame = 0;
+    if (moved && completed) {
+      activity.dx = event.clientX - activity.downX;
+      activity.dy = event.clientY - activity.downY;
+      paintDrag();
+    }
     activity = null;
     if (container.hasPointerCapture(event.pointerId)) container.releasePointerCapture(event.pointerId);
     if (!card) return;
     card.element.classList.remove("dragging");
-    if (moved) save({positions: {[card.id]: {x: card.x, y: card.y}}, reset: false});
-    else if (event.type === "pointerup") select(card.id);
+    card.element.style.translate = "";
+    if (moved) {
+      if (!completed) Object.assign(card, {x: left, y: top});
+      place(card);
+      if (completed) save({positions: {[card.id]: {x: card.x, y: card.y}}, reset: false});
+    } else if (completed) select(card.id);
   }
   container.onpointerup = finish;
   container.onpointercancel = finish;
+  container.onlostpointercapture = finish;
+  function zoomAt(factor, x = container.clientWidth / 2, y = canvasHeight() / 2) {
+    if (!cards.size || activity) return;
+    const previous = view.zoom;
+    view.zoom = clamp(previous * factor, minimumZoom, 2);
+    view.x = x - (x - view.x) * view.zoom / previous;
+    view.y = y - (y - view.y) * view.zoom / previous;
+    drawTransform();
+  }
   container.onwheel = event => {
     if (!cards.size) return;
     event.preventDefault();
     const rect = container.getBoundingClientRect();
-    const x = event.clientX - rect.left, y = event.clientY - rect.top;
-    const previous = view.zoom;
-    view.zoom = clamp(previous * Math.exp(-event.deltaY * .0018), .15, 2);
-    view.x = x - (x - view.x) * view.zoom / previous;
-    view.y = y - (y - view.y) * view.zoom / previous;
-    drawTransform();
+    zoomAt(Math.exp(-event.deltaY * .0018), event.clientX - rect.left, event.clientY - rect.top);
   };
   controls.search.oninput = visibility;
-  controls.kind.onchange = visibility;
+  for (const button of buttons) {
+    button.onclick = () => {
+      kind = button.dataset.filter;
+      for (const other of buttons) other.setAttribute("aria-pressed", String(other === button));
+      visibility();
+    };
+  }
+  controls.zoomIn.onclick = () => zoomAt(1.2);
+  controls.zoomOut.onclick = () => zoomAt(1 / 1.2);
+  function expand(open) {
+    controls.workspace.classList.toggle("is-expanded", open);
+    controls.fullscreen.setAttribute("aria-pressed", String(open));
+    controls.fullscreen.textContent = open ? "Exit Full Screen" : "Full Screen";
+    fit();
+  }
+  controls.fullscreen.onclick = () => expand(!controls.workspace.classList.contains("is-expanded"));
+  controls.workspace.onkeydown = event => {
+    if (event.key === "Escape" && controls.workspace.classList.contains("is-expanded")) {
+      expand(false);
+      controls.fullscreen.focus();
+    }
+  };
   controls.fit.onclick = fit;
   controls.reset.onclick = () => {
     for (const item of cards.values()) {
@@ -334,6 +453,7 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
     save({positions: {}, reset: true});
   };
   visibility();
-  fit();
+  if (cards.size) fit();
+  else drawTransform();
   return {select};
 }

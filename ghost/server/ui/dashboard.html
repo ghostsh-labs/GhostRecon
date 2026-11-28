@@ -11,7 +11,17 @@
 <body>
   <header class="top">
     <div class="shell masthead">
-      <div class="identity"><span class="brand-symbol" aria-hidden="true"><i></i></span><h1>Ghost<span>Recon</span></h1></div>
+      <div class="identity">
+        <svg class="brand-symbol" width="40" height="40" viewBox="0 0 40 40" fill="none" aria-hidden="true">
+          <circle cx="20" cy="20" r="15" opacity=".35"/>
+          <circle cx="20" cy="20" r="10" opacity=".7"/>
+          <circle cx="20" cy="20" r="4" fill="currentColor" stroke="none"/>
+          <path d="M20 1v8m0 22v8M1 20h8m22 0h8M20 20 32 8"/>
+          <path d="M8 8h5M8 8v5m24 19h-5m5 0v-5" opacity=".55"/>
+        </svg>
+        <h1>GHOST<span>RECON</span></h1>
+        <span id="case-type" class="case-badge">SINGLE WORKSPACE</span>
+      </div>
       <div class="case-controls">
         <label for="case-select">Investigation</label>
         <select id="case-select"><option value="legacy">Single workspace</option></select>
@@ -21,7 +31,7 @@
   </header>
   <main class="shell">
     <section class="case-heading">
-      <div><p class="case-type" id="case-type">Investigation workspace</p><h2 id="case-title">Single workspace</h2><p id="case-description" hidden></p></div>
+      <div><h2 id="case-title">Single workspace</h2><p id="case-description" hidden></p></div>
       <button id="refresh" type="button">Refresh</button>
     </section>
     <section class="panel run-panel" aria-labelledby="run-heading">
@@ -37,22 +47,42 @@
       </form>
       <p id="status" role="status" aria-live="polite"></p>
     </section>
-    <div class="columns">
+    <div class="columns" id="canvas-workspace">
       <section class="panel graph-panel" aria-labelledby="graph-heading">
         <header class="panel-top">
           <div><h3 id="graph-heading">Intelligence graph</h3><p id="graph-summary"></p></div>
-          <div class="toolbar"><button id="fit" type="button">Fit</button><button id="reset-layout" type="button">Reset layout</button></div>
+          <button id="canvas-fullscreen" class="chromed-button" type="button" aria-pressed="false">Full Screen</button>
         </header>
-        <div class="graph-filters">
-          <label for="graph-search">Search nodes</label><input id="graph-search" type="search" placeholder="Indicator or evidence">
-          <label for="graph-kind">Node kind</label>
-          <select id="graph-kind">
-            <option value="">All kinds</option><option>NEW</option><option>SEED</option><option>INTENT</option>
-            <option>CONFIRMED</option><option>INFERRED</option><option>EXPOSURE</option><option>OVERLAP</option>
-          </select>
+        <div class="graph-stage">
+          <div id="graph" class="graph" aria-label="Investigation flow canvas"></div>
+          <div id="canvas-hud" class="canvas-hud" aria-label="Canvas controls">
+            <div class="canvas-filter-row">
+              <label class="canvas-search">
+                <span class="sr-only">Search nodes</span>
+                <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><circle cx="8.5" cy="8.5" r="4.75"/><path d="m12 12 4 4"/></svg>
+                <input id="graph-search" type="search" placeholder="Search nodes">
+              </label>
+              <div id="graph-kind" class="filter-pills" role="group" aria-label="Filter node kinds">
+                <button type="button" data-filter="" aria-pressed="true">All</button>
+                <button type="button" data-filter="CONFIRMED" aria-pressed="false">Confirmed</button>
+                <button type="button" data-filter="INFERRED" aria-pressed="false">Inferred</button>
+                <button type="button" data-filter="EXPOSURE" aria-pressed="false">Exposures</button>
+                <button type="button" data-filter="OVERLAP" aria-pressed="false">Overlaps</button>
+                <button type="button" data-filter="NEW" aria-pressed="false">New</button>
+              </div>
+            </div>
+            <div class="canvas-actions">
+              <button id="reset-layout" type="button">Auto-Layout</button>
+              <button id="fit" type="button">Fit</button>
+              <div class="zoom-controls" role="group" aria-label="Zoom controls">
+                <button id="zoom-out" type="button" aria-label="Zoom out">−</button>
+                <output id="graph-zoom" aria-label="Zoom level">100%</output>
+                <button id="zoom-in" type="button" aria-label="Zoom in">+</button>
+              </div>
+            </div>
+          </div>
         </div>
-        <div id="graph" class="graph" aria-label="Investigation flow canvas"></div>
-        <footer class="graph-footer"><span>Drag to move or pan · Scroll to zoom</span><output id="graph-zoom" aria-label="Zoom level">100%</output></footer>
+        <footer class="graph-footer"><span>Drag to move nodes or pan · Scroll to zoom</span></footer>
       </section>
       <aside class="sidebar">
         <section class="panel side-panel" aria-labelledby="inspector-heading"><header class="side-header"><h3 id="inspector-heading">Evidence inspector</h3></header><div id="inspector" class="inspector"></div></section>

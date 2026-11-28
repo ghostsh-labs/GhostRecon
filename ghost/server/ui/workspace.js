@@ -8,7 +8,7 @@ const selector = document.querySelector("#case-select");
 const dialog = document.querySelector("#case-dialog");
 const createForm = document.querySelector("#case-create");
 const caseError = document.querySelector("#case-error");
-const names = {"cti-campaign": "CTI campaign", "client-surface": "Client surface"};
+const names = {"cti-campaign": "CTI CAMPAIGN", "client-surface": "CLIENT SURFACE"};
 let selected = new URLSearchParams(window.location.search).get("case") || "";
 let catalog = new Map();
 let revision = 0;
@@ -74,7 +74,9 @@ async function refresh() {
   selector.value = slug;
   const meta = catalog.get(slug);
   document.querySelector("#case-title").textContent = meta?.title || "Single workspace";
-  document.querySelector("#case-type").textContent = names[meta?.case_type] || "Investigation workspace";
+  const badge = document.querySelector("#case-type");
+  badge.textContent = names[meta?.case_type] || "SINGLE WORKSPACE";
+  badge.dataset.caseType = meta?.case_type || "legacy";
   const description = document.querySelector("#case-description");
   description.textContent = meta?.description || "";
   description.hidden = !description.textContent;
@@ -88,8 +90,13 @@ async function refresh() {
       inspector: document.querySelector("#inspector"),
       summary: document.querySelector("#graph-summary"),
       search: document.querySelector("#graph-search"),
-      kind: document.querySelector("#graph-kind"),
+      filters: document.querySelector("#graph-kind"),
+      hud: document.querySelector("#canvas-hud"),
+      workspace: document.querySelector("#canvas-workspace"),
+      fullscreen: document.querySelector("#canvas-fullscreen"),
       zoom: document.querySelector("#graph-zoom"),
+      zoomIn: document.querySelector("#zoom-in"),
+      zoomOut: document.querySelector("#zoom-out"),
       fit: document.querySelector("#fit"),
       reset: document.querySelector("#reset-layout")
     });

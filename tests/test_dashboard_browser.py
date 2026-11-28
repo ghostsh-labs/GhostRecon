@@ -42,37 +42,61 @@ def test_case_canvas_drag_reload_and_overlap_panel(tmp_path):
                 page.goto(host + "/?case=campaign")
                 seed = page.locator('[data-kind="SEED"]')
                 seed.wait_for()
+                colors = page.evaluate("""() => ({
+                    background: getComputedStyle(document.body).backgroundColor,
+                    canvas: getComputedStyle(document.querySelector("#graph")).backgroundColor,
+                    chrome: getComputedStyle(document.querySelector(".top")).backgroundColor,
+                    card: getComputedStyle(document.querySelector(".graph-node")).backgroundColor,
+                    accent: getComputedStyle(document.querySelector(".brand-symbol")).color,
+                    legacy: Array.from(document.querySelectorAll("body *"), element =>
+                        getComputedStyle(element).backgroundColor).filter(color =>
+                        ["rgb(30, 30, 30)", "rgb(37, 37, 37)", "rgb(44, 44, 44)"].includes(color))
+                })""")
+                assert colors == {"background": "rgb(5, 8, 13)", "canvas": "rgb(5, 8, 13)",
+                                  "chrome": "rgb(10, 15, 24)", "card": "rgb(14, 21, 34)",
+                                  "accent": "rgb(0, 212, 255)", "legacy": []}
+                assert page.locator("#case-type").inner_text() == "CTI CAMPAIGN"
                 assert page.locator('[data-kind="OVERLAP"]').count() == 1
                 assert page.locator("#overlap-count").inner_text() == "1"
                 assert page.locator(".flow-label").all_text_contents() == ["spawns", "yields", "overlaps_with"]
                 confirmed = page.locator('[data-kind="CONFIRMED"]')
                 assert confirmed.locator(".node-new").inner_text() == "NEW"
-                page.locator("#graph-kind").select_option("NEW")
+                assert confirmed.locator(".node-header .node-kind").inner_text() == "CONFIRMED"
+                assert confirmed.locator(".node-body .node-title").inner_text() == "cdn.example.test"
+                assert confirmed.locator(".node-footer").inner_text().startswith("sha256:")
+                assert confirmed.locator(".node-port").count() == 2
+                page.get_by_role("button", name="New", exact=True).click()
                 assert seed.evaluate("(box) => box.classList.contains('dimmed')")
                 assert not confirmed.evaluate("(box) => box.classList.contains('dimmed')")
-                assert page.locator(".flow-line:not(.collapsed-edge)").count() == 3
-                page.locator("#graph-kind").select_option("")
+                assert page.locator(".flow-edge:not(.collapsed-edge)").count() == 3
+                page.get_by_role("button", name="All", exact=True).click()
                 page.locator("#graph-search").fill("absent-fixture")
                 assert page.locator(".graph-node.dimmed").count() == 4
                 page.locator("#graph-search").fill("")
                 intent = page.locator('[data-kind="INTENT"]')
                 intent.get_by_role("button", name="Collapse children").click()
                 assert not confirmed.is_visible()
-                assert intent.locator(".node-count").inner_text() == "+1 children"
+                assert intent.locator(".node-count").inner_text() == "+1 hidden"
                 intent.get_by_role("button", name="Expand children").click()
                 assert confirmed.is_visible()
 
                 line = page.locator(".flow-line").first
                 old_curve = line.get_attribute("d")
+                assert re.fullmatch(r"M [\d.]+ [\d.]+ C (?:[\d.]+ ){5}[\d.]+", old_curve)
+                seed.hover()
+                assert intent.evaluate("(box) => box.classList.contains('is-linked')")
+                assert line.evaluate("(edge) => getComputedStyle(edge).stroke") == "rgb(0, 212, 255)"
+                page.screenshot(path=tmp_path / "obsidian-dashboard.png")
                 original = seed.evaluate("(node) => [node.style.left, node.style.top]")
                 rect = seed.bounding_box()
                 page.mouse.move(rect["x"] + 20, rect["y"] + 22)
                 page.mouse.down()
                 page.mouse.move(rect["x"] + 92, rect["y"] + 70, steps=8)
-                assert line.get_attribute("d") != old_curve
+                playwright.expect(line).not_to_have_attribute("d", old_curve)
                 with page.expect_response(lambda response: response.url.endswith("/api/tasks/campaign/layout")) as saved:
                     page.mouse.up()
                 assert saved.value.ok
+                assert seed.get_attribute("data-selected") == "false"
                 moved = seed.evaluate("(node) => [node.style.left, node.style.top]")
                 assert moved != original
                 page.reload()
@@ -101,16 +125,28 @@ def test_case_canvas_drag_reload_and_overlap_panel(tmp_path):
                 assert page.locator(".graph-world").evaluate("(node) => node.style.transform") != transform
                 canvas.hover()
                 before_zoom = page.locator("#graph-zoom").inner_text()
+                grid = page.locator(".graph-grid")
+                spacing = grid.evaluate("(grid) => grid.style.backgroundSize")
                 page.mouse.wheel(0, -320)
                 playwright.expect(page.locator("#graph-zoom")).not_to_have_text(before_zoom)
+                assert grid.evaluate("(grid) => grid.style.backgroundSize") != spacing
                 page.locator("#fit").click()
                 playwright.expect(page.locator("#graph-zoom")).to_have_text(before_zoom)
+                page.get_by_role("button", name="Zoom in").click()
+                playwright.expect(page.locator("#graph-zoom")).not_to_have_text(before_zoom)
+                page.get_by_role("button", name="Full Screen", exact=True).click()
+                assert page.locator("#canvas-workspace").evaluate("(workspace) => workspace.classList.contains('is-expanded')")
+                page.keyboard.press("Escape")
+                assert not page.locator("#canvas-workspace").evaluate("(workspace) => workspace.classList.contains('is-expanded')")
                 page.locator("#case-select").select_option("campaign")
                 playwright.expect(page.locator("#case-title")).to_have_text("campaign")
                 with page.expect_response(lambda response: response.url.endswith("/api/tasks/campaign/layout")) as reset:
                     page.locator("#reset-layout").click()
                 assert reset.value.ok
                 assert seed.evaluate("(node) => [node.style.left, node.style.top]") == original
+                page.set_viewport_size({"width": 390, "height": 844})
+                assert page.get_by_role("button", name="Auto-Layout").is_visible()
+                assert page.evaluate("document.documentElement.scrollWidth === window.innerWidth")
                 assert not errors, errors
                 browser.close()
         finally:
