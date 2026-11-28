@@ -31,4 +31,22 @@ Pipe authorized source text into **ingest-secrets --kind domain --seed example.o
 
 Use **ingest-intel --kind domain --seed example.org --platform licensed_feed --locator provider-name --source breach** with a JSON summary on stdin. The allowed fields are **record_count** (nonnegative integer), **latest_date** (YYYY-MM-DD) and **indicators** (array of objects with **kind** and **value**, for domain, IP, ASN and hash IOC only). The same format supports **passive_dns**, **infrastructure** and **organization** imports. Keep raw credential and session material in the approved evidence system.
 
+
+## Operational commands
+
+~~~powershell
+python .\ghostrecon.py run --source ioc-enrich --kind ip --seed 1.1.1.1
+python .\ghostrecon.py scan-repo --target C:\Approved\Checkout
+python .\ghostrecon.py run --preset ioc-pivot --kind ip --seed 1.1.1.1 --dry-run
+python .\ghostrecon.py run --preset ioc-pivot --kind ip --seed 1.1.1.1
+python .\ghostrecon.py run --task TASK_ID
+python .\ghostrecon.py report | Out-File -Encoding utf8 .\intelligence-brief.md
+~~~
+
+The IOC collector records historical ports, names and tags from InternetDB and routing and registry observations from RIPEstat. Each response has its own evidence digest. A domain seed requires one unambiguous IP already imported through the passive DNS feed. [InternetDB](https://internetdb.shodan.io/) · [RIPEstat Network Info](https://stat.ripe.net/docs/data-api/api-endpoints/network-info) · [RIPEstat AS Overview](https://stat.ripe.net/docs/data-api/api-endpoints/as-overview)
+
+**scan-repo** uses Gitleaks on an authorized local checkout with Git network protocols disabled. For GitHub provenance, use **--target https://github.com/ORG/REPO --checkout LOCAL_PATH**. The local checkout's origin must match. The scanner's JSON goes directly to a pipe and is masked before case state is written. [Gitleaks report options](https://github.com/gitleaks/gitleaks/blob/master/cmd/root.go)
+
+**run** with a source alone collects one observation. **run** without a source runs one reasoning turn over the masked state. The default engine is Claude CLI, and **--engine codex** selects Codex. **--dry-run** outputs the context without calling the engine or a collector. Presets are **attack-surface**, **leak-hunt**, and **ioc-pivot**. A queue entry requires a separate **run --task TASK_ID** command. Active tasks require explicit active mode and current scope approval at proposal and execution.
+
 Run **python -m pytest** from the repository root and **go test ./...** from **ghost/**.

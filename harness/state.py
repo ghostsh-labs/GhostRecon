@@ -11,7 +11,8 @@ from .secrets import digest
 
 
 STATES = ("unverified", "confirmed_exposure", "remediated", "false_positive")
-PLANNER = {"version": 1, "seeds": {}, "pivots": {}, "artifacts": {}}
+PLANNER = {"version": 1, "seeds": {}, "pivots": {}, "artifacts": {}, "objectives": {}, "intent_updates": {}, "tasks": {}}
+OPTIONAL_PLANNER = {"objectives", "intent_updates", "tasks"}
 FINDINGS = {"version": 1, "findings": {}}
 
 
@@ -23,8 +24,12 @@ def load(path, template):
     if not path.exists():
         return {key: {} if isinstance(value, dict) else value for key, value in template.items()}
     data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or data.get("version") != 1 or data.keys() != template.keys():
+    optional = OPTIONAL_PLANNER if template is PLANNER else set()
+    if (not isinstance(data, dict) or data.get("version") != 1
+            or not (template.keys() - optional <= data.keys() <= template.keys())):
         raise ValueError("Incompatible GhostRecon state schema")
+    for key in optional - data.keys():
+        data[key] = {}
     if any(not isinstance(data[key], dict) for key in template if key != "version"):
         raise ValueError("Invalid GhostRecon state collection")
     return data

@@ -5,10 +5,13 @@ import argparse
 import http.client
 import json
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
 
+from harness import brief, reasoning
+from harness.collectors import github_leaks, ioc_enrich
 from harness.recon import ACTIVE, DNS_TYPES, MAX_BYTES, PASSIVE, Network, clean_facts
 from harness.scope import Scope, seed
 from harness.secrets import credential_rows, digest, project_credentials, scrub
@@ -18,8 +21,10 @@ ROOT = Path(__file__).resolve().parent
 KINDS = ("domain", "organization", "asn", "ip", "email", "ioc")
 CATEGORIES = ("leaked_credential", "exposed_service", "dangling_dns", "shadow_it", "infrastructure_link")
 FEEDS = ("passive_dns", "breach", "infrastructure", "organization")
+PASSIVE_KINDS = {source: info[2] for source, info in PASSIVE.items()} | {"ioc-enrich": {"domain", "ip"}}
 PLATFORMS = ("github", "gitlab", "gist", "local", "licensed_feed")
 QUESTIONS = {
+    "ioc-enrich": "What historical InternetDB observations and routing registrations cover this IOC?",
     "ct": "Which names appear in certificate transparency records?",
     "archive": "Which hosts appear in the archive index?",
     "bgp": "Which prefixes are announced by this ASN?",
@@ -48,11 +53,16 @@ def register_parser():
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("run", "ingest-secrets", "ingest-intel", "infer"):
         command = commands.add_parser(name, allow_abbrev=False)
-        command.add_argument("--kind", required=True, choices=KINDS)
-        command.add_argument("--seed", required=True)
+        command.add_argument("--kind", required=name != "run", choices=KINDS)
+        command.add_argument("--seed", required=name != "run")
         if name == "run":
             command.add_argument("--mode", choices=("passive", "active"), default="passive")
-            command.add_argument("--source", required=True, choices=sorted(set(PASSIVE) | ACTIVE))
+            action = command.add_mutually_exclusive_group()
+            action.add_argument("--source", choices=sorted(set(PASSIVE_KINDS) | ACTIVE))
+            action.add_argument("--task")
+            command.add_argument("--engine", choices=("claude", "codex"))
+            command.add_argument("--preset", choices=reasoning.PRESETS)
+            command.add_argument("--dry-run", action="store_true")
             command.add_argument("--record", choices=DNS_TYPES)
         elif name == "infer":
             command.add_argument("--category", required=True, choices=CATEGORIES)
@@ -67,6 +77,10 @@ def register_parser():
             else:
                 command.add_argument("--source", required=True, choices=FEEDS)
     commands.add_parser("status", allow_abbrev=False)
+    commands.add_parser("report", allow_abbrev=False)
+    scan = commands.add_parser("scan-repo", allow_abbrev=False)
+    scan.add_argument("--target", required=True)
+    scan.add_argument("--checkout")
     commands.add_parser("plan", allow_abbrev=False)
     finding = commands.add_parser("finding", allow_abbrev=False)
     finding.add_argument("artifact")
@@ -116,15 +130,32 @@ def observe(db, edge, platform, facts, sha256, rows=()):
     return {"artifact": artifact, "findings": list(dict.fromkeys(findings))}
 
 
-def collect(args, db, directory, value):
-    if (args.mode == "active") != (args.source in ACTIVE):
-        raise ValueError("Source and investigation mode do not match")
+def validate_collection(scope, mode, source, kind, value):
+    if seed(kind, value) != value or scrub(value) != value:
+        raise ValueError("Collection requires a normalized, non-credential seed")
+    if kind in {"domain", "ip"} and scope.excluded(value):
+        raise ValueError("Seed is excluded by investigation scope")
+    if mode == "active" and source in ACTIVE and kind in {"domain", "ip"}:
+        if source == "dns" and kind != "domain":
+            raise ValueError("DNS requires a domain")
+        scope.require(value)
+    elif mode != "passive" or kind not in PASSIVE_KINDS.get(source, ()):
+        raise ValueError("Source, seed and investigation mode do not match")
+
+
+def collect(args, db, directory, scope, value):
+    validate_collection(scope, args.mode, args.source, args.kind, value)
     if args.record and args.source != "dns":
         raise ValueError("Record type applies only to DNS")
-    scope = Scope(args.scope or directory / "scope.json")
-    if args.kind in {"domain", "ip"} and scope.excluded(value):
-        raise ValueError("Seed is excluded by investigation scope")
     network = Network(scope, args.mode, rate_limit(directory))
+    if args.source == "ioc-enrich":
+        address = ioc_enrich.observed_ip(db.planner, value) if args.kind == "domain" else value
+        records = ioc_enrich.collect(network, value, address)
+        edge = pivot(db, args.kind, value, args.source, args.mode)
+        results = [observe(db, edge, platform, facts, sha256, rows)
+                   for facts, sha256, rows, platform in records]
+        return {"artifacts": [row["artifact"] for row in results],
+                "findings": [finding for row in results for finding in row["findings"]]}
     action = network.active if args.mode == "active" else network.passive
     options = (args.record or "A",) if args.mode == "active" else ()
     facts, sha256, rows, platform = action(args.source, args.kind, value, *options)
@@ -166,13 +197,70 @@ def ingest(args, db, value):
                     "repo_or_url": scrub(args.locator)[:400]}, digest(raw))
 
 
+def run(args, db, directory):
+    scope = Scope(args.scope or directory / "scope.json")
+    planning = args.dry_run or args.preset or args.engine or not (args.source or args.task)
+    if args.task:
+        if planning or args.kind or args.seed:
+            raise ValueError("Task execution takes only its ID and collection options")
+        task = db.planner["tasks"].get(args.task)
+        if not task or task["status"] != "queued" or task["mode"] != args.mode:
+            raise ValueError("Unknown task, completed task or mode mismatch")
+        candidate = db.planner["seeds"][task["seed"]]
+        args.kind, args.seed, args.source = candidate["kind"], candidate["value"], task["source"]
+    if bool(args.kind) != bool(args.seed) or (args.source and not args.seed):
+        raise ValueError("Supply a seed and its type together")
+    if args.record and args.source != "dns":
+        raise ValueError("Record type applies only to DNS")
+    value = seed(args.kind, args.seed) if args.seed else None
+
+    def validate(mode, source, kind, value):
+        if mode == "active" and args.mode != "active":
+            raise ValueError("An active proposal requires an active planning invocation")
+        validate_collection(scope, mode, source, kind, value)
+
+    if args.source:
+        validate(args.mode, args.source, args.kind, value)
+    if planning and value:
+        if args.kind in {"domain", "ip"} and scope.excluded(value):
+            raise ValueError("Seed is excluded by investigation scope")
+        if args.mode == "active":
+            scope.require(value)
+        db.record("seeds", {"kind": args.kind, "value": scrub(value)})
+
+    result = {}
+    if args.source and not args.dry_run:
+        result = collect(args, db, directory, scope, value)
+        if planning:
+            db.save()
+    if args.task:
+        task["status"] = "completed"
+    if planning:
+        snapshot = reasoning.context(db, ROOT, args.mode, PASSIVE_KINDS, ACTIVE, args.preset)
+        if args.dry_run:
+            return {"dry_run": True, "collection_source": args.source, "context": snapshot}
+        result.update(reasoning.apply(db, reasoning.invoke(args.engine or "claude", snapshot), validate))
+    db.save()
+    return result
+
+
 def execute(args, db, directory):
     if args.command == "status":
         return db.snapshot()
+    if args.command == "run":
+        return run(args, db, directory)
+    if args.command == "report":
+        return brief.render(db.snapshot(), Scope(args.scope or directory / "scope.json"))
+    if args.command == "scan-repo":
+        label, platform, sha256, rows = github_leaks.scan(args.target, args.checkout)
+        edge = pivot(db, "repository", label, "secrets", "passive")
+        result = observe(db, edge, platform, {"source_record_count": len(rows)}, sha256, rows)
+        db.save()
+        return result
     if args.command == "plan":
         return {
             "instructions": (ROOT / "prompts" / "planner_system.md").read_text(encoding="utf-8"),
-            "collectors": {"passive": sorted(PASSIVE), "active": sorted(ACTIVE), "offline": sorted(FEEDS)},
+            "collectors": {"passive": sorted(PASSIVE_KINDS), "active": sorted(ACTIVE), "offline": sorted(FEEDS)},
             "state": db.snapshot(),
         }
     if args.command == "triage":
@@ -187,9 +275,7 @@ def execute(args, db, directory):
         return {"finding": finding}
 
     value = seed(args.kind, args.seed)
-    if args.command == "run":
-        result = collect(args, db, directory, value)
-    elif args.command == "infer":
+    if args.command == "infer":
         if args.related not in db.planner["artifacts"]:
             raise ValueError("Unknown related artifact")
         edge = pivot(db, args.kind, scrub(value), "inferred", "passive")
@@ -208,11 +294,14 @@ def main(argv=None):
         with lock(directory):
             result = execute(args, Investigation(directory), directory)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError,
-            RecursionError, http.client.HTTPException):
+            RecursionError, http.client.HTTPException, subprocess.SubprocessError):
         # Provider errors, decoder fragments and local paths may contain sensitive evidence.
         print("GhostRecon rejected the operation or could not complete collection.", file=sys.stderr)
         return 1
-    print(json.dumps(result, ensure_ascii=True))
+    if isinstance(result, str):
+        sys.stdout.buffer.write((result + "\n").encode("utf-8"))
+    else:
+        print(json.dumps(result, ensure_ascii=True))
     return 0
 
 

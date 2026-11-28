@@ -89,6 +89,7 @@ class Scope:
         for key in ("allow", "exclude"):
             if not isinstance(data[key], list) or not all(isinstance(item, str) for item in data[key]):
                 raise ValueError("Scope rules must be arrays of strings")
+        self.investigation = data["investigation"]
         self.allow = tuple(Rule(item) for item in data["allow"])
         self.exclude = tuple(Rule(item) for item in data["exclude"])
 

@@ -10,6 +10,7 @@ import ssl
 import time
 from urllib.parse import urlencode
 
+from .collectors import ct_passive
 from .scope import domain, ip
 from .secrets import detect, digest, project_credentials, scrub
 
@@ -52,7 +53,7 @@ class Network:
 
     def provider_address(self, host, subject):
         zone = {"web.archive.org": "archive.org", "stat.ripe.net": "ripe.net",
-                "api.github.com": "github.com"}.get(host, host)
+                "api.github.com": "github.com", "internetdb.shodan.io": "shodan.io"}.get(host, host)
         if (subject == zone or subject.endswith("." + zone) or self.scope.includes(host)
                 or self.scope.excluded(host)):
             raise ValueError("OSINT provider overlaps investigation scope")
@@ -88,8 +89,8 @@ class Network:
         if self.mode != "passive" or kind not in kinds:
             raise ValueError("Source requires a compatible passive seed")
         if source == "ct":
-            query = {"q": "%." + value, "output": "json"}
-        elif source == "archive":
+            return ct_passive.collect(self, value)
+        if source == "archive":
             query = {"url": value + "/*", "output": "json", "fl": "timestamp,original",
                      "limit": 100, "collapse": "urlkey"}
         elif source == "github-org":
@@ -104,10 +105,7 @@ class Network:
         exchange = self.request(host, self.provider_address(host, value), "GET", path)
         result = json_response(exchange)
         # Project typed facts only. Evidence content and returned URLs stay in memory.
-        if source == "ct":
-            facts = sorted({name for row in result for line in row["name_value"].splitlines()
-                            if (name := clean_domain(line)) and (name == value or name.endswith("." + value))})[:500]
-        elif source == "archive":
+        if source == "archive":
             from urllib.parse import urlsplit
 
             facts = sorted({(date, name) for date, url in result[1:]
