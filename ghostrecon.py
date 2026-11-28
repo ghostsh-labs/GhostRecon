@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 from harness import brief, cases, ioc_export, overlaps, pivots, planner_context, reasoning, run_delta, stix
-from harness.collectors import active_probe, github_leaks, github_remote, ioc_enrich, kali_wrappers, tenant_passive
+from harness.collectors import active_probe, github_leaks, github_remote, infra_history, ioc_enrich, kali_wrappers, tenant_passive
 from harness.recon import ACTIVE, DNS_TYPES, MAX_BYTES, PASSIVE, Network, clean_facts
 from harness.scope import Scope, endpoint, ip, seed
 from harness.secrets import credential_rows, digest, project_credentials, scrub
@@ -26,6 +26,8 @@ FEEDS = ("passive_dns", "breach", "infrastructure", "organization")
 PASSIVE_KINDS = {source: info[2] for source, info in PASSIVE.items()} | {"ioc-enrich": {"domain", "ip"}}
 PLATFORMS = ("github", "gitlab", "gist", "local", "licensed_feed")
 QUESTIONS = {
+    "pdns": "What historical DNS records did the passive provider observe?",
+    "cert-pivot": "Which hosts does the passive provider associate with this certificate fingerprint?",
     "tenant": "What tenant and DNS posture are evidenced by the passive source?",
     "hash-artifact": "What content pivots can be computed from the supplied local file?",
     "import-stix": "What observable is asserted in the supplied STIX bundle?",
@@ -112,7 +114,8 @@ def register_parser():
     use.add_argument("slug")
     commands.add_parser("kali-check", allow_abbrev=False, help="check optional tool names on PATH")
     adapter = commands.add_parser("collect", allow_abbrev=False, help="collect or import evidence without a model")
-    adapter.add_argument("--tool", choices=(*kali_wrappers.PASSIVE_TOOLS, *kali_wrappers.ACTIVE_TOOLS, "tenant"), required=True)
+    adapter.add_argument("--tool", choices=(*kali_wrappers.PASSIVE_TOOLS, *kali_wrappers.ACTIVE_TOOLS, "tenant", "pdns", "cert-pivot"),
+                         required=True)
     adapter.add_argument("--target", required=True)
     adapter.add_argument("--mode", choices=("passive", "active"), default="passive")
     adapter.add_argument("--stdin", action="store_true", help="import a reviewed tool output stream")
@@ -349,6 +352,8 @@ def collect_adapter(args, db, directory):
     expected = "active" if args.tool in kali_wrappers.ACTIVE_TOOLS else "passive"
     if args.mode != expected:
         raise ValueError("Collection mode does not match the tool")
+    if args.tool in {"pdns", "cert-pivot"}:
+        return collect_infra_history(args, db, directory)
     scope = Scope(args.scope or directory / "scope.json")
     kind = "ip" if args.tool == "nmap" else "domain"
     value = endpoint(args.target) if args.tool == "httpx" else seed(kind, args.target)
@@ -397,6 +402,30 @@ def collect_adapter(args, db, directory):
         return probe_host(args, db, directory)
     else:
         raise ValueError("This tool accepts existing evidence through --stdin")
+    db.save()
+    return result
+
+
+def collect_infra_history(args, db, directory):
+    if args.stdin:
+        raise ValueError("This collector uses a fixed provider endpoint")
+    if args.tool == "cert-pivot":
+        credentials = infra_history.censys_credentials()
+        if not credentials:
+            return {"status": "skipped", "message": "Set CENSYS_API_ID and CENSYS_API_SECRET to enable Censys Search."}
+        kind, value = "ioc", infra_history.fingerprint(args.target)
+    else:
+        kind, value = "domain", seed("domain", args.target)
+    scope = Scope(args.scope or directory / "scope.json")
+    if scrub(value) != value or scope.excluded(value):
+        raise ValueError("Invalid or excluded collection target")
+    network = Network(scope, "passive", rate_limit(directory))
+    if args.tool == "pdns":
+        facts, sha256, platform = infra_history.pdns(network, value)
+    else:
+        facts, sha256, platform = infra_history.cert_pivot(network, value, credentials)
+    edge = pivot(db, kind, value, args.tool, "passive")
+    result = observe(db, edge, platform, facts, sha256)
     db.save()
     return result
 

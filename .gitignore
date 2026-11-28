@@ -4,6 +4,9 @@ __pycache__/
 /cases/
 state/*
 !state/scope.json
+/ghostrecon-ui
+/ghostrecon-ui.pid
+/.ghostrecon-ui.*
 *.exe
 *.out
 *.err

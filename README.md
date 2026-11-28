@@ -17,6 +17,15 @@ go run ./cmd/ghost
 
 Open http://127.0.0.1:8787/. Python 3.9+ and Go 1.25+ are required. Isolate cases with Python's global **--state-dir** or Go's **-state-dir**. Each case needs its own **scope.json** for collection. Override it with **--scope** or **-scope**.
 
+On Kali, run the launcher from the repository root. It builds the dashboard when the executable is missing or its Go sources, migrations, or embedded UI assets have changed.
+
+~~~sh
+./scripts/kali-start.sh
+./scripts/kali-stop.sh
+~~~
+
+Open http://127.0.0.1:8788/. The launcher listens on loopback and writes **ghostrecon-ui.log** and **ghostrecon-ui.pid** in the repository root. Set **GHOSTRECON_PORT** to use a different loopback port or **GHOSTRECON_PYTHON** to select a Python executable.
+
 ## Investigation workflow
 
 - Passive mode queries fixed third-party CT, archive-index, routing-registry and public repository inventory endpoints. Import authorized passive DNS, organization, breach and infrastructure summaries with **ingest-intel**. [GitHub organization repository API](https://docs.github.com/en/rest/repos/repos#list-organization-repositories)
@@ -123,6 +132,19 @@ python .\ghostrecon.py import-stix .\campaign.json --case client-edge
 **diff** shows additions and changes from the latest successful collection relative to the preceding one. Repeated observations refresh **last_seen** and **run_id** while preserving the original observation and **first_seen**. Newly recorded evidence shows a **NEW** badge. Use the canvas kind and search filters to dim other nodes, the parent toggles to fold branches, and the inspector to copy a Markdown evidence note.
 
 **export-iocs --format stix** builds deterministic STIX 2.1 bundles with supported observables, single-value indicators and inferred relationship objects. **import-stix** records supported observables and single-value indicators as claims observed in the supplied bundle, with the bundle's SHA-256 digest, and imports supported related-to links as inferred. STIX support covers domain names, IPv4 and IPv6 addresses, HTTP(S) URLs, certificate hashes and ASNs. Other pivot types remain in JSON/CSV and case overlaps. [STIX 2.1 specification](https://docs.oasis-open.org/cti/stix/v2.1/stix-v2.1.pdf)
+
+## Passive DNS history and certificate search
+
+~~~sh
+python3 ghostrecon.py collect --tool pdns --target example.org --case client-edge
+python3 ghostrecon.py collect --tool cert-pivot --target "$CERT_SHA256" --case campaign-alpha
+~~~
+
+**pdns** queries AlienVault OTX and retains historical A, AAAA and CNAME records with provider first-seen and last-seen times when available. **OTX_API_KEY** is optional. These are dated observations for timeline and overlap review. [AlienVault OTX passive DNS endpoint](https://github.com/AlienVault-OTX/OTX-Python-SDK/blob/master/IndicatorTypes.py)
+
+**cert-pivot** accepts a 64-character hexadecimal certificate or SPKI SHA-256 hash. Set **CENSYS_API_ID** and **CENSYS_API_SECRET** in the environment for an account with Legacy Search API access. Without both variables, the command reports a successful skip. It records the IPs of matching hosts and the service inventory Censys returned for those hosts. [Censys Search API](https://search.censys.io/api)
+
+Both commands query only their fixed HTTPS providers. GhostRecon hashes each response, saves only masked and projected evidence, and matches the resulting indicators against confirmed artifacts in other cases.
 
 ## Reviewed Kali captures
 

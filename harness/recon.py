@@ -54,7 +54,8 @@ class Network:
     def provider_address(self, host, subject):
         zone = {"web.archive.org": "archive.org", "stat.ripe.net": "ripe.net",
                 "api.github.com": "github.com", "internetdb.shodan.io": "shodan.io",
-                "login.microsoftonline.com": "microsoftonline.com"}.get(host, host)
+                "login.microsoftonline.com": "microsoftonline.com",
+                "otx.alienvault.com": "alienvault.com", "search.censys.io": "censys.io"}.get(host, host)
         if (subject == zone or subject.endswith("." + zone) or self.scope.includes(host)
                 or self.scope.excluded(host)):
             raise ValueError("OSINT provider overlaps investigation scope")
@@ -66,13 +67,26 @@ class Network:
                 return address
         raise ValueError("No independent public OSINT provider address")
 
-    def request(self, host, address, method, path):
+    def request(self, host, address, method, path, *, provider_credential=None):
         if method not in {"GET", "HEAD"}:
             raise ValueError("Only GET and HEAD are permitted")
+        headers = {"User-Agent": "GhostRecon/1", "Accept-Encoding": "identity"}
+        if provider_credential is not None:
+            if self.mode != "passive" or method != "GET":
+                raise ValueError("Credentials are restricted to passive provider GETs")
+            if (host == "otx.alienvault.com"
+                    and re.fullmatch(r"/api/v1/indicators/domain/[a-z0-9.-]+/passive_dns", path)
+                    and re.fullmatch(r"[!-~]+", provider_credential)):
+                headers["X-OTX-API-KEY"] = provider_credential
+            elif (host == "search.censys.io" and path.startswith("/api/v2/hosts/search?")
+                  and re.fullmatch(r"Basic [A-Za-z0-9+/]+={0,2}", provider_credential)):
+                headers["Authorization"] = provider_credential
+            else:
+                raise ValueError("Credentials are restricted to fixed provider endpoints")
         self.mark_request()
         deadline = time.monotonic() + TIMEOUT
         with PinnedHTTPS(host, address) as connection:
-            connection.request(method, path, headers={"User-Agent": "GhostRecon/1", "Accept-Encoding": "identity"})
+            connection.request(method, path, headers=headers)
             with connection.getresponse() as response:
                 # A redirect is an observation. The client never follows its Location.
                 chunks = bytearray()
