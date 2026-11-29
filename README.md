@@ -34,6 +34,34 @@ Open http://127.0.0.1:8788/ or http://localhost:8788/. The launcher listens on l
 - Use **python ghostrecon.py plan** to export the planner instructions and masked graph for analyst review.
 - Use **finding ARTIFACT_ID exposed_service** to open triage for a recorded observation. Use **infer --related ARTIFACT_ID --category infrastructure_link --kind domain --seed example.org** to save a correlation. Use **triage FINDING_ID confirmed_exposure --escalate** to record a local IR escalation after reviewing the evidence.
 
+## Autonomous recon sweep
+
+~~~sh
+python3 ghostrecon.py auto --case acme --seed acme.com
+python3 ghostrecon.py auto --case acme --seed acme.com --mode active --max-rounds 20 --max-tool-calls 200
+python3 ghostrecon.py auto --case acme --seed acme-corp --kind github_org
+python3 ghostrecon.py auto --case acme --stop
+python3 ghostrecon.py ask --case acme --question "Why did the planner skip the API hosts?"
+~~~
+
+**auto** runs the planner → worker loop ported from the GHOST engine's recon sweep (`RunReconSweep`). Each round:
+
+1. **Recon planner.** It sees the seed, the case scope, the usable tools, the assets named by confirmed evidence, what was discovered last round, what has already run and the remaining budget. It returns up to 6 intents, each a tool, a target and a reason.
+2. **Code validation of every intent.** The tool must be known and usable here. The target must be the seed or a discovered asset of a kind the tool accepts; domain targets must belong to the seed's domain. Excluded assets are refused. Active tools need **--mode active** and a target in the case scope; otherwise the intent is logged as *blocked* with the `scope add` command to approve it. A tool and target pair that already ran in any earlier sweep, or was collected by hand, is skipped.
+3. **Workers.** Three run the intents in parallel through GhostRecon's own `collect`, `run`, `probe` and `scan-github` code, so scope checks, the httpx and probe CNAME and destination-IP checks, rate limits and secret masking apply exactly as on the CLI. The worker makes no model call; the planner already chose.
+4. **Analyst** (skip with **--no-analyze**). It reviews the round's new confirmed artifacts. Its observations are saved as **inferred** artifacts linked to the confirmed evidence, and any exposure it raises is a lead that starts **unverified** in triage. It can never confirm anything.
+
+| Tier | Tools |
+| --- | --- |
+| Passive (always) | ct, archive, tenant, pdns (needs OTX_API_KEY), ioc, scan-github, plus installed subfinder, amass, theHarvester, gau, dnstwist, cloud_enum, trufflehog |
+| Active (`--mode active`, in-scope targets only) | dnsx, httpx (ProjectDiscovery), probe, nmap (`-sT -sV`, top 1000 ports) |
+
+The sweep stops when the planner has no new valid step, at **--max-rounds** (default 10, maximum 40), at **--max-tool-calls** (alias **--max-requests**; default 50, maximum 500), after 5 consecutive rounds without new artifacts or exposures, or on **auto --stop** / the dashboard's **Stop** button. In-flight tools finish first. Only one sweep runs per case. The engine is `claude -p` (no tools, read-only), or Codex with **--engine codex**. nuclei, ffuf, katana, auth replay and anything that fuzzes, brute-forces, exploits or validates credentials are deliberately not available.
+
+Every sweep writes **sweep.sqlite** in the case directory (**state/sweep.sqlite** for the single workspace). It holds the run row and heartbeat, the activity stream, every tool dispatch, and a transcript of each planner, analyst and Ask engine call, with credentials masked. **ask** answers questions from those transcripts only. It is read-only and cannot steer a sweep.
+
+In the dashboard, **Autonomous recon sweep** starts a sweep for the selected case (**Run N rounds** or **Run until stop**, the 40-round and 500-call maximum) and streams its activity live. Click an evidence row to select it on the canvas. **Reasoning transcripts** lists the engine calls; click one to read its masked input and reply in the inspector, or ask about it.
+
 ## Evidence intake
 
 Pipe authorized source text into **ingest-secrets --kind domain --seed example.org --platform local --locator repository-name**. The built-in detector runs in process. Supply file path, commit SHA, author handle, and commit date using the matching flags when available. Use **--format gitleaks** for a Gitleaks JSON stream handed directly to stdin. Scanner configuration and supported output options are documented by [Gitleaks](https://github.com/gitleaks/gitleaks).
@@ -56,7 +84,7 @@ The IOC collector records historical ports, names and tags from InternetDB and r
 
 **scan-repo** uses Gitleaks on an authorized local checkout with Git network protocols disabled. For GitHub provenance, use **--target https://github.com/ORG/REPO --checkout LOCAL_PATH**. The local checkout's origin must match. The scanner's JSON goes directly to a pipe and is masked before case state is written. [Gitleaks report options](https://github.com/gitleaks/gitleaks/blob/master/cmd/root.go)
 
-**run** with a source alone collects one observation. **run** without a source runs one reasoning turn over the masked state. The default engine is Claude CLI, and **--engine codex** selects Codex. **--dry-run** outputs the context without calling the engine or a collector. Presets are **attack-surface**, **leak-hunt**, and **ioc-pivot**. A queue entry requires a separate **run --task TASK_ID** command. Active tasks require explicit active mode and current scope approval at proposal and execution.
+**run** with a source alone collects one observation. **run** without a source runs one proposal-only reasoning turn over the masked state; use **auto** for the autonomous loop. The default engine is Claude CLI, and **--engine codex** selects Codex. **--dry-run** outputs the context without calling the engine or a collector. Presets are **attack-surface**, **leak-hunt**, and **ioc-pivot**. A queue entry requires a separate **run --task TASK_ID** command. Active tasks require explicit active mode and current scope approval at proposal and execution.
 
 ## Web probe and SIEM export
 

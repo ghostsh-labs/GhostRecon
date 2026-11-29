@@ -34,6 +34,7 @@ const (
 	// providers (Wayback, crt.sh) plus the collector's retry backoff.
 	CommandTimeout = 75 * time.Second
 	RunTimeout     = 150 * time.Second
+	AskTimeout     = 200 * time.Second
 	maxDiagnostic  = 400
 )
 
@@ -123,16 +124,24 @@ func (b Bridge) call(ctx context.Context, args ...string) (json.RawMessage, erro
 	return b.caseCall(ctx, "", nil, args...)
 }
 
-func (b Bridge) caseCall(ctx context.Context, slug string, payload []byte, args ...string) (json.RawMessage, error) {
-	if slug != "" && slug != "legacy" && !db.ValidSlug(slug) {
+// Ask sends a read-only question about a case's recorded sweep transcripts to the engine.
+// invocation > 0 limits the context to that one transcript.
+func (b Bridge) Ask(ctx context.Context, slug, question string, invocation int64) (json.RawMessage, error) {
+	question = strings.TrimSpace(question)
+	if question == "" || len([]rune(question)) > intake.MaxAskQuestion || invocation < 0 {
 		return nil, intake.ErrInvalid
 	}
-	timeout := CommandTimeout
-	if len(args) > 0 && args[0] == "run" {
-		timeout = RunTimeout
+	args := []string{"ask", "--question=" + question}
+	if invocation > 0 {
+		args = append(args, fmt.Sprintf("--invocation=%d", invocation))
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	// The engine CLI authenticates from the operator's profile (HOME, APPDATA), so it inherits the environment.
+	return b.execute(ctx, slug, nil, AskTimeout, true, args...)
+}
+
+// Command returns the interpreter and arguments that run ghostrecon.py for a case. The
+// launcher wraps the script with -I so a planted module in the working directory never loads.
+func (b Bridge) Command(slug string, args ...string) (string, []string) {
 	command := []string{"-I", "-B", "-c",
 		"import runpy,sys; from pathlib import Path; path=sys.argv.pop(1); sys.path.insert(0,str(Path(path).parent)); runpy.run_path(path,run_name='__main__')",
 		filepath.Join(b.Root, "ghostrecon.py")}
@@ -148,18 +157,47 @@ func (b Bridge) caseCall(ctx context.Context, slug string, payload []byte, args 
 	if b.Scope != "" && (slug == "" || slug == "legacy") {
 		command = append(command, "--scope="+b.Scope)
 	}
-	cmd := exec.CommandContext(ctx, b.Python, append(command, args...)...)
+	return b.Python, append(command, args...)
+}
+
+// restrictedEnv is the environment for state and collection commands: system configuration
+// only, never inherited service credentials.
+func restrictedEnv() []string {
+	var env []string
+	for _, entry := range os.Environ() {
+		name := strings.ToUpper(strings.SplitN(entry, "=", 2)[0])
+		if slices.Contains([]string{"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "SYSTEMDRIVE", "LANG",
+			"SSL_CERT_FILE", "SSL_CERT_DIR"}, name) {
+			env = append(env, entry)
+		}
+	}
+	return env
+}
+
+func (b Bridge) caseCall(ctx context.Context, slug string, payload []byte, args ...string) (json.RawMessage, error) {
+	timeout := CommandTimeout
+	if len(args) > 0 && args[0] == "run" {
+		timeout = RunTimeout
+	}
+	return b.execute(ctx, slug, payload, timeout, false, args...)
+}
+
+func (b Bridge) execute(ctx context.Context, slug string, payload []byte, timeout time.Duration, inheritEnv bool, args ...string) (json.RawMessage, error) {
+	if slug != "" && slug != "legacy" && !db.ValidSlug(slug) {
+		return nil, intake.ErrInvalid
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	python, command := b.Command(slug, args...)
+	cmd := exec.CommandContext(ctx, python, command...)
 	cmd.Dir = b.Root
 	if payload != nil {
 		cmd.Stdin = bytes.NewReader(payload)
 	}
-	for _, env := range os.Environ() {
-		name := strings.ToUpper(strings.SplitN(env, "=", 2)[0])
-		// The collector needs system configuration, never inherited service credentials.
-		if slices.Contains([]string{"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "SYSTEMDRIVE", "LANG",
-			"SSL_CERT_FILE", "SSL_CERT_DIR"}, name) {
-			cmd.Env = append(cmd.Env, env)
-		}
+	if inheritEnv {
+		cmd.Env = os.Environ()
+	} else {
+		cmd.Env = restrictedEnv()
 	}
 	data, err := cmd.Output()
 	if err != nil {

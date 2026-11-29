@@ -2,6 +2,7 @@
 import {bindRun} from "./run-control.js";
 import {node, renderGraph} from "./lineage-graph.js";
 import {renderFindings} from "./task-console.js";
+import {bindSweep} from "./sweep-control.js";
 
 const status = document.querySelector("#status");
 const selector = document.querySelector("#case-select");
@@ -13,6 +14,7 @@ let selected = new URLSearchParams(window.location.search).get("case") || "";
 let catalog = new Map();
 let revision = 0;
 let saves = Promise.resolve();
+let currentGraph;
 
 function report(message, error = false) {
   status.textContent = message;
@@ -34,6 +36,7 @@ function scoped(slug, route, body) {
 function selectCase(slug) {
   selected = slug;
   watchRuns(slug);
+  watchSweep(slug);
   const url = new URL(window.location);
   url.searchParams.set("case", slug);
   window.history.replaceState(null, "", url);
@@ -71,6 +74,7 @@ async function refresh() {
   if (turn !== revision) return;
   selected = slug;
   watchRuns(slug);
+  watchSweep(slug);
   const url = new URL(window.location);
   url.searchParams.set("case", slug);
   window.history.replaceState(null, "", url);
@@ -105,6 +109,7 @@ async function refresh() {
       fit: document.querySelector("#fit"),
       reset: document.querySelector("#reset-layout")
     });
+  currentGraph = graph;
   renderOverlaps(alerts, graph, slug);
   renderFindings(document.querySelector("#findings"), state,
     (route, body) => scoped(slug, route, body), refresh, report, id => graph.select(id, true));
@@ -141,4 +146,11 @@ createForm.addEventListener("submit", async event => {
 });
 const watchRuns = bindRun(document.querySelector("#run"), scoped, reload, report);
 watchRuns(selected);
+const watchSweep = bindSweep({
+  form: document.querySelector("#sweep"), status: document.querySelector("#sweep-status"),
+  feed: document.querySelector("#activity"), transcripts: document.querySelector("#transcripts"),
+  inspector: document.querySelector("#inspector"), askForm: document.querySelector("#ask"),
+  askScope: document.querySelector("#ask-scope"), answer: document.querySelector("#ask-answer"), api,
+  select: id => currentGraph?.select(id, true), changed: reload
+});
 reload();

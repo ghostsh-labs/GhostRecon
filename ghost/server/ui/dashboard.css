@@ -388,3 +388,58 @@ dialog::backdrop { background: rgba(5, 8, 13, .8); }
   .filter-pills { gap: 2px; }
   .case-heading { padding-block: 14px; }
 }
+
+/* Autonomous recon sweep */
+.sweep-panel { padding: 12px 15px; margin-bottom: 14px; border-top: 1px solid color-mix(in srgb, var(--line), var(--blue) 35%); }
+.sweep-top { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 16px; margin-bottom: 8px; }
+.sweep-top h3 { font-size: 14px; }
+#sweep-status { font: 11px/1.5 var(--mono); color: var(--secondary); overflow-wrap: anywhere; }
+#sweep-status[data-state="running"] { color: var(--blue); }
+#sweep-status[data-state="completed"] { color: #86efac; }
+#sweep-status[data-state="stopped"] { color: var(--amber); }
+#sweep-status[data-state="failed"] { color: #fda4af; }
+#sweep input[name="rounds"] { width: 76px; font-family: var(--mono); }
+.activity {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 6px 0;
+  max-height: 220px;
+  overflow: auto;
+  background: var(--void);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  font: 11px/1.55 var(--mono);
+}
+.activity:empty { display: none; }
+.activity-row { display: grid; grid-template-columns: 62px 128px minmax(0, 1fr); gap: 8px; padding: 1px 10px; color: var(--secondary); }
+.activity-row time { color: var(--muted); }
+.activity-row span:last-child { color: var(--ink); overflow-wrap: anywhere; }
+.activity-tag { color: var(--sky); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.activity-row[data-kind="intent"] .activity-tag { color: var(--blue); }
+.activity-row[data-kind="evidence"] .activity-tag { color: var(--green); }
+.activity-row[data-kind="analysis"] .activity-tag { color: var(--violet); }
+.activity-row[data-kind="blocked"] .activity-tag, .activity-row[data-kind="warning"] .activity-tag { color: var(--amber); }
+.activity-row[data-error="true"] .activity-tag, .activity-row[data-error="true"] span:last-child { color: #fda4af; }
+.activity-row[data-kind="stop"] { border-top: 1px dashed var(--line); margin-top: 3px; padding-top: 3px; }
+.activity-row.is-link { cursor: pointer; }
+.activity-row.is-link:hover, .activity-row.is-link:focus-visible { background: var(--card); }
+.transcript-item {
+  display: block;
+  width: 100%;
+  margin-bottom: 6px;
+  text-align: left;
+  border-left: 2px solid var(--blue);
+  background: var(--card);
+}
+.transcript-item[data-error="true"] { border-left-color: var(--red); }
+.transcript-item strong, .transcript-item small { display: block; }
+.transcript-item strong { font: 12px var(--mono); }
+.transcript-item small { color: var(--secondary); }
+.ask-form { display: grid; gap: 6px; margin-top: 8px; }
+.ask-form textarea { resize: vertical; font-size: 13px; }
+#ask-scope { color: var(--muted); }
+.ask-answer { margin-top: 8px; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink); }
+.ask-answer:empty { display: none; }
+.ask-answer[data-error="true"] { color: #fda4af; }
+.inspector button { margin-top: 8px; }
+@media (max-width: 640px) { .activity-row { grid-template-columns: 56px minmax(0, 1fr); } .activity-tag { display: none; } }

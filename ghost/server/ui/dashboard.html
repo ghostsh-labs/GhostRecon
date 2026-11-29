@@ -48,6 +48,24 @@
       <p id="run-status" role="status" aria-live="polite">Checking run status...</p>
       <p id="status" role="status" aria-live="polite"></p>
     </section>
+    <section class="panel sweep-panel" aria-labelledby="sweep-heading">
+      <header class="sweep-top">
+        <h3 id="sweep-heading">Autonomous recon sweep</h3>
+        <p id="sweep-status" role="status" aria-live="polite">Checking sweep status...</p>
+      </header>
+      <form id="sweep">
+        <label class="seed-input">Root asset<input name="seed" required maxlength="253" placeholder="example.org"></label>
+        <label>Asset type<select name="kind"><option value="domain">Domain</option><option value="ip">IP address</option><option value="github_org">GitHub org</option></select></label>
+        <label>Mode<select name="mode"><option value="passive">Passive</option><option value="active">Active (in-scope only)</option></select></label>
+        <label>Rounds<input name="rounds" type="number" min="1" max="40" value="10"></label>
+        <label class="consent"><input type="checkbox" name="analyze" checked> Analyst pass</label>
+        <label id="sweep-consent" hidden class="consent"><input type="checkbox" name="consent"> I authorize active requests to targets in this case's scope.</label>
+        <button class="primary" type="submit">Run N rounds</button>
+        <button id="sweep-until" type="button">Run until stop</button>
+        <button id="sweep-stop" type="button" disabled>Stop</button>
+      </form>
+      <ol id="activity" class="activity" aria-label="Sweep activity"></ol>
+    </section>
     <div class="columns" id="canvas-workspace">
       <section class="panel graph-panel" aria-labelledby="graph-heading">
         <header class="panel-top">
@@ -87,6 +105,17 @@
       </section>
       <aside class="sidebar">
         <section class="panel side-panel" aria-labelledby="inspector-heading"><header class="side-header"><h3 id="inspector-heading">Evidence inspector</h3></header><div id="inspector" class="inspector"></div></section>
+        <section class="panel side-panel" aria-labelledby="transcript-heading">
+          <header class="side-header"><h3 id="transcript-heading">Reasoning transcripts</h3></header>
+          <div>
+            <div id="transcripts"><p>No sweep transcripts yet.</p></div>
+            <form id="ask" class="ask-form">
+              <label>Ask about reasoning <span id="ask-scope">(recent calls)</span><textarea name="question" rows="2" maxlength="2000" required placeholder="Why did the planner skip the API hosts?"></textarea></label>
+              <button type="submit">Ask</button>
+            </form>
+            <p id="ask-answer" class="ask-answer" role="status" aria-live="polite"></p>
+          </div>
+        </section>
         <section class="panel side-panel" aria-labelledby="overlap-heading"><header class="side-header"><h3 id="overlap-heading">Overlaps / Correlations</h3><span id="overlap-count" class="counter">0</span></header><div id="overlaps"></div></section>
         <section class="panel side-panel" aria-labelledby="exposure-heading"><header class="side-header"><h3 id="exposure-heading">Exposure triage</h3></header><div id="findings"></div></section>
       </aside>

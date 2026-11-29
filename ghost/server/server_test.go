@@ -34,7 +34,7 @@ func TestDashboardAssets(t *testing.T) {
 	for _, item := range []struct{ path, content string }{
 		{"/", "GhostRecon"}, {"/", "graph-search"}, {"/", "graph-kind"}, {"/ui/dashboard.css", ".panel"}, {"/ui/workspace.js", "renderGraph"},
 		{"/ui/lineage-graph.js", "renderGraph"}, {"/ui/run-control.js", "bindRun"},
-		{"/ui/task-console.js", "renderFindings"},
+		{"/ui/task-console.js", "renderFindings"}, {"/ui/sweep-control.js", "bindSweep"},
 	} {
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, httptest.NewRequest("GET", "http://"+host+item.path, nil))

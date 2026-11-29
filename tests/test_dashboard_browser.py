@@ -22,6 +22,22 @@ def test_case_canvas_drag_reload_and_overlap_panel(tmp_path):
                         "--platform", "licensed_feed", "--locator", "fixture", "--source", "infrastructure"],
                        input=b'{"indicators":[{"kind":"domain","value":"cdn.example.test"}]}',
                        check=True, capture_output=True)
+    # A finished sweep, written by the Python store, for the Go dashboard to read back.
+    from harness.sweep_store import SweepStore
+
+    store = SweepStore(state / "cases" / "campaign")
+    run_id = store.start_run(mode="passive", seed_kind="domain", seed_value="example.test", goal="", engine="claude",
+                             max_rounds=10, max_tool_calls=50, pid=1)
+    invocation = store.record_invocation(run_id=run_id, round_=1, role="planner", engine="claude",
+                                         prompt='{"instructions": "You are the RECON PLANNER"}',
+                                         response='[{"tool": "ct", "target": "example.test"}]', error="",
+                                         started="2026-01-01T00:00:00+00:00", finished="2026-01-01T00:00:05+00:00")
+    store.activity(run_id, "planner", "intent", "ct → example.test: start with certificate transparency",
+                   round_=1, tool="ct", target="example.test", invocation=invocation)
+    store.activity(run_id, "worker", "evidence", "ct example.test: 1 new artifact(s), 1 recorded", round_=1)
+    store.finish_run(run_id, "completed", "Recon frontier exhausted after 2 round(s): no new valid step.",
+                     rounds=2, tool_calls=1, new_artifacts=1, new_exposures=0)
+    store.close()
     exe = tmp_path / ("dashboard.exe" if sys.platform == "win32" else "dashboard")
     subprocess.run([go, "build", "-o", exe, "./cmd/ghost"], cwd=root / "ghost", check=True)
     with subprocess.Popen([exe, "-root", root, "-state-dir", state, "-python", sys.executable, "-port", "0"],
@@ -56,7 +72,19 @@ def test_case_canvas_drag_reload_and_overlap_panel(tmp_path):
                                   "chrome": "rgb(10, 15, 24)", "card": "rgb(14, 21, 34)",
                                   "accent": "rgb(0, 212, 255)", "legacy": []}
                 assert page.locator("#case-type").inner_text() == "CTI CAMPAIGN"
-                page.locator('input[name="seed"]').fill("invalid")
+                sweep_status = page.locator("#sweep-status")
+                playwright.expect(sweep_status).to_have_text(re.compile(
+                    r"Completed \| round 2/10 \| 1/50 tool calls .*Recon frontier exhausted"))
+                playwright.expect(page.locator("#activity li")).to_have_count(2)
+                assert page.locator('#sweep input[name="seed"]').input_value() == "example.test"
+                assert page.locator("#sweep-stop").is_disabled()
+                page.locator("#transcripts .transcript-item").first.click()
+                playwright.expect(page.locator("#inspector")).to_contain_text("Invocation 1 | planner")
+                playwright.expect(page.locator("#inspector")).to_contain_text("RECON PLANNER")
+                page.locator('#sweep select[name="mode"]').select_option("active")
+                assert page.locator("#sweep-consent").is_visible()
+                page.locator('#sweep select[name="mode"]').select_option("passive")
+                page.locator('#run input[name="seed"]').fill("invalid")
                 page.get_by_role("button", name="Run pivot").click()
                 run_status = page.locator("#run-status")
                 playwright.expect(run_status).to_have_text(re.compile("Failed.*valid seed"))

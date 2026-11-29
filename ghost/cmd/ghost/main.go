@@ -27,6 +27,18 @@ func absolute(value string) string {
 	return path
 }
 
+// catalogDir mirrors ghostrecon.py: the default state directory keeps cases beside it in the
+// repository; any other state directory keeps them in its own cases/ subdirectory.
+func catalogDir(bridge agent.Bridge, stateDir string) string {
+	if bridge.Cases != "" {
+		return bridge.Cases
+	}
+	if filepath.Clean(stateDir) == filepath.Join(bridge.Root, "state") {
+		return filepath.Join(bridge.Root, "cases")
+	}
+	return filepath.Join(stateDir, "cases")
+}
+
 func main() {
 	root := flag.String("root", "..", "GhostRecon repository root")
 	// Debian and Kali ship only python3; a bare "python" makes every dashboard call fail.
@@ -65,8 +77,10 @@ func main() {
 		log.Fatal(err)
 	}
 	host := listener.Addr().String()
-	dashboard := &http.Server{Handler: server.NewWithCases(bridge, host, index), ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout: 10 * time.Second, WriteTimeout: agent.RunTimeout + 10*time.Second, IdleTimeout: 30 * time.Second}
+	options := server.Options{StateDir: indexDir, CasesDir: catalogDir(bridge, indexDir),
+		Sweeps: &agent.Sweeper{Bridge: bridge, LogDir: indexDir}}
+	dashboard := &http.Server{Handler: server.NewDashboard(bridge, host, index, options), ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout: 10 * time.Second, WriteTimeout: agent.AskTimeout + 10*time.Second, IdleTimeout: 30 * time.Second}
 	log.Printf("GhostRecon dashboard at http://%s", host)
 	log.Fatal(dashboard.Serve(listener))
 }

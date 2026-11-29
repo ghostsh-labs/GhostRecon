@@ -11,11 +11,13 @@ import socket
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from pathlib import Path
 
-from harness import brief, cases, ioc_export, overlaps, pivots, planner_context, reasoning, run_delta, stix
+from harness import (brief, cases, ioc_export, overlaps, pivots, planner_context, reasoning, run_delta, stix,
+                     sweep_engine)
 from harness.collectors import (active_probe, github_leaks, github_remote, infra_history, ioc_enrich, kali_runner,
                                 kali_wrappers, tenant_passive)
 from harness.recon import ACTIVE, DNS_TYPES, MAX_BYTES, PASSIVE, Network, clean_facts
@@ -133,6 +135,23 @@ def register_parser():
     adapter.add_argument("--sources", help="theHarvester source list (default: free sources)")
     adapter.add_argument("--keyword", help="cloud_enum keyword (default: derived from the target)")
     adapter.add_argument("--repo", help="trufflehog local path or https:// Git URL")
+    auto = commands.add_parser("auto", allow_abbrev=False, help="run an autonomous recon sweep (planner -> workers)")
+    auto.add_argument("--seed", help="root asset to map (a domain by default)")
+    auto.add_argument("--kind", choices=("domain", "ip", "github_org"), default="domain")
+    auto.add_argument("--goal", default="", help="optional objective for the planner")
+    auto.add_argument("--mode", choices=("passive", "active"), default="passive",
+                      help="active also lets the planner run httpx/dnsx/nmap/probe on in-scope targets")
+    auto.add_argument("--max-rounds", type=int, default=sweep_engine.DEFAULT_ROUNDS)
+    auto.add_argument("--max-tool-calls", "--max-requests", dest="max_tool_calls", type=int,
+                      default=sweep_engine.DEFAULT_TOOL_CALLS)
+    auto.add_argument("--engine", choices=("claude", "codex"), default="claude")
+    auto.add_argument("--no-analyze", action="store_true", help="skip the analyst pass over new evidence")
+    auto.add_argument("--stop", action="store_true", help="ask the running sweep in this case to stop")
+    auto.add_argument("--quiet", action="store_true", help="do not print live progress to stderr")
+    ask_parser = commands.add_parser("ask", allow_abbrev=False, help="ask about recorded sweep reasoning (read-only)")
+    ask_parser.add_argument("--question", required=True)
+    ask_parser.add_argument("--invocation", type=int, help="limit the context to one transcript")
+    ask_parser.add_argument("--engine", choices=("claude", "codex"), default="claude")
     scope_parser = commands.add_parser("scope", allow_abbrev=False, help="show or edit the active collection scope")
     scope_actions = scope_parser.add_subparsers(dest="scope_command", required=True)
     for name in ("show", "add", "remove"):
@@ -166,7 +185,7 @@ def register_parser():
     triage.add_argument("--escalate", action="store_true")
     for command in ("collect", "scan-repo", "scan-github", "probe", "run", "report", "export-iocs",
                     "ingest-secrets", "ingest-intel", "infer", "status", "workspace", "layout", "overlaps",
-                    "finding", "triage", "plan", "hash-artifact", "import-stix", "diff"):
+                    "finding", "triage", "plan", "hash-artifact", "import-stix", "diff", "auto", "ask"):
         commands.choices[command].add_argument("--case", dest="case_slug", default=argparse.SUPPRESS)
     return parser
 
@@ -178,17 +197,21 @@ def read_stdin():
     return raw
 
 
+RATE_LOCK = threading.Lock()  # Sweep workers share one process; keep request starts 1 s apart.
+
+
 def rate_limit(directory, *, jitter=False):
     path = directory / ".last-request"
 
     def before_request():
-        now = time.time()
-        if path.exists():
-            wait = float(path.read_text(encoding="ascii")) + 1 - now
-            if wait > 2:
-                raise ValueError("Host clock moved backwards during rate limiting")
-            time.sleep(max(0, wait) + (random.uniform(0.05, 0.25) if jitter else 0))
-        path.write_text(str(time.time()), encoding="ascii")
+        with RATE_LOCK:
+            now = time.time()
+            if path.exists():
+                wait = float(path.read_text(encoding="ascii")) + 1 - now
+                if wait > 2:
+                    raise ValueError("Host clock moved backwards during rate limiting")
+                time.sleep(max(0, wait) + (random.uniform(0.05, 0.25) if jitter else 0))
+            path.write_text(str(time.time()), encoding="ascii")
 
     return before_request
 
@@ -421,18 +444,24 @@ def adapter_target(args, scope):
     return expected, kind, value
 
 
-def prepare_tool_run(args, scope_path):
+def prepare_tool_run(args, scope_path, directory):
     """Run the installed tool before the case lock is taken, so a long scan never blocks the case."""
     check_tool_options(args)
     if args.tool in PROVIDER_TOOLS or args.stdin or args.builtin:
         return None
-    _, _, value = adapter_target(args, Scope(scope_path))
+    scope = Scope(scope_path)
+    expected, _, value = adapter_target(args, scope)
     executable = kali_runner.locate(args.tool)
     if not executable:
         if args.tool in BUILTIN:
             return {"fallback": f"{args.tool} is not installed, so GhostRecon used its built-in {BUILTIN[args.tool]} "
                                 f"collector. {kali_runner.install_hint(args.tool)}, or pass --builtin to skip this check."}
         raise ValueError(kali_runner.missing(args.tool))
+    if args.tool == "httpx":
+        # Anti-SSRF before httpx connects: every CNAME hop must be in scope and the address must be public.
+        address = Network(scope, expected, rate_limit(directory)).address(value)
+        if not address.is_global:
+            raise ValueError("httpx requires a public destination IP")
     raw, meta = kali_runner.run(args.tool, value, executable=executable, timeout=args.timeout, ports=args.ports,
                                 sources=args.sources, keyword=args.keyword, repo=args.repo)
     return {"raw": raw, "meta": meta}
@@ -710,15 +739,18 @@ def dispatch(args):
     if args.command == "scope":
         with lock(directory):
             return edit_scope(args, scope_path)
+    if args.command == "auto":
+        return start_sweep(args, catalog, slug, named, directory, scope_path)
+    if args.command == "ask":
+        return sweep_engine.ask(directory, args.question, engine=args.engine, describe=describe_error,
+                                invocation_id=args.invocation)
     if args.command == "collect":
-        args.tool_run = prepare_tool_run(args, scope_path)
+        args.tool_run = prepare_tool_run(args, scope_path, directory)
+    if args.command in READ_ONLY:
+        # State files are replaced atomically, so reads never wait behind a running collector.
+        return execute_read(args, Investigation(directory, named=named), catalog, slug, named, directory)
     with lock(directory):
         db = Investigation(directory, named=named)
-        if args.command == "diff":
-            return run_delta.describe(db, overlaps.for_case(catalog, slug) if named else [])
-        if args.command == "workspace":
-            return {**db.snapshot(), "case_slug": slug if named else "legacy",
-                    "layout": cases.read(directory / "layout.json", {})}
         if args.command == "layout":
             layout = catalog.layout(directory, json.loads(read_stdin()))
             if named:
@@ -737,6 +769,49 @@ def dispatch(args):
         with lock(base):
             overlaps.refresh(catalog)
     return result
+
+
+READ_ONLY = {"status", "workspace", "diff", "export-iocs", "report", "plan"}
+
+
+def execute_read(args, db, catalog, slug, named, directory):
+    if args.command == "diff":
+        return run_delta.describe(db, overlaps.for_case(catalog, slug) if named else [])
+    if args.command == "workspace":
+        return {**db.snapshot(), "case_slug": slug if named else "legacy",
+                "layout": cases.read(directory / "layout.json", {})}
+    return execute(args, db, directory)
+
+
+def start_sweep(args, catalog, slug, named, directory, scope_path):
+    if args.stop:
+        return sweep_engine.request_stop(directory)
+    if not args.seed:
+        raise ValueError("auto needs --seed with the root asset to map, for example --seed example.org")
+    if args.kind == "github_org":
+        if not sweep_engine.GITHUB_ORG.fullmatch(args.seed):
+            raise ValueError(f"Enter a valid seed for type github_org: {args.seed[:80]!r} was rejected")
+        value = args.seed
+    else:
+        value = user_seed(args.kind, args.seed)
+    scope = Scope(scope_path)
+    if args.kind in {"domain", "ip"} and scope.excluded(value):
+        raise ValueError("Seed is excluded by investigation scope")
+    base = ["--state-dir", str(args.state_dir), "--case", slug if named else "legacy"]
+    if args.cases_dir:
+        base += ["--cases-dir", str(args.cases_dir)]
+    if args.scope and not named:
+        base += ["--scope", str(args.scope)]
+
+    def execute_tool(arguments):
+        return dispatch(register_parser().parse_args([*base, *arguments]))
+
+    echo = None if args.quiet else (lambda line: print(line, file=sys.stderr, flush=True))
+    config = sweep_engine.SweepConfig(
+        directory=directory, named=named, scope=scope, seed_kind=args.kind, seed_value=value, mode=args.mode,
+        goal=args.goal, engine=args.engine, max_rounds=args.max_rounds, max_tool_calls=args.max_tool_calls,
+        analyze=not args.no_analyze, echo=echo)
+    return sweep_engine.run_sweep(config, execute=execute_tool, describe=describe_error)
 
 
 SCOPE_HINT = (". Authorize the target with: ghostrecon.py scope add HOST_OR_CIDR "

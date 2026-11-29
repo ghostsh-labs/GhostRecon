@@ -57,7 +57,8 @@ def lock(directory):
         if os.name == "nt":
             import msvcrt
 
-            deadline = time.monotonic() + 60
+            # Generous: sweep workers queue behind built-in collectors that fetch while holding the lock.
+            deadline = time.monotonic() + 300
             while True:
                 handle.seek(0)
                 try:

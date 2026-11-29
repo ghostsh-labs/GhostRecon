@@ -30,12 +30,14 @@ type CaseBackend interface {
 	RunCase(context.Context, string, intake.Run) (json.RawMessage, error)
 	TriageCase(context.Context, string, string, string, bool) (json.RawMessage, error)
 	SaveLayout(context.Context, string, []byte) (json.RawMessage, error)
+	Ask(context.Context, string, string, int64) (json.RawMessage, error)
 }
 
 type caseRoutes struct {
 	backend CaseBackend
 	index   *db.Store
 	mu      sync.Mutex
+	options *Options // nil: sweep, activity and transcript routes are off
 }
 
 func NewWithCases(backend CaseBackend, host string, index *db.Store) http.Handler {
@@ -61,6 +63,9 @@ func (p Point) valid() bool {
 }
 
 func (routes *caseRoutes) register(mux *http.ServeMux, host string) {
+	if routes.options != nil {
+		routes.registerSweeps(mux, host)
+	}
 	mux.HandleFunc("GET /api/cases", func(w http.ResponseWriter, r *http.Request) {
 		routes.mu.Lock()
 		defer routes.mu.Unlock()

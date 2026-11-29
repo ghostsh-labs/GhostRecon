@@ -1,0 +1,89 @@
+"""Tools the recon planner may dispatch. Each maps to one fixed GhostRecon CLI invocation.
+
+Deliberately absent (never ported from GHOST's tools.go): nuclei, ffuf, katana, auth replay, and
+anything that fuzzes, brute-forces, exploits or validates credentials.
+"""
+
+import os
+from dataclasses import dataclass
+
+from .collectors import kali_runner
+
+KINDS = ("domain", "ip", "github_org", "repository")
+
+
+@dataclass(frozen=True)
+class SweepTool:
+    name: str
+    tier: str  # passive: never contacts the target. active: contacts it; requires active mode + scope.
+    kinds: tuple
+    summary: str
+    binary: str = ""  # Kali tool that must be installed; "" for GhostRecon's own collectors.
+    needs_env: str = ""
+
+    def command(self, target, root_domain):
+        """GhostRecon CLI arguments (after the global options) for this dispatch."""
+        name = self.name
+        if name == "ct":
+            return ["run", "--source", "ct", "--kind", "domain", "--seed", target]
+        if name == "archive":
+            return ["run", "--source", "archive", "--kind", "domain", "--seed", target]
+        if name == "ioc":
+            return ["run", "--source", "ioc-enrich", "--kind", "ip", "--seed", target]
+        if name in {"tenant", "pdns"}:
+            return ["collect", "--tool", name, "--target", target]
+        if name == "scan-github":
+            return ["scan-github", "--org", target, "--max-repos", "20"]
+        if name == "probe":
+            return ["probe", "--mode", "active", "--target", target]
+        if name == "trufflehog":
+            return ["collect", "--tool", "trufflehog", "--target", root_domain, "--repo", target]
+        mode = ["--mode", "active"] if self.tier == "active" else []
+        return ["collect", *mode, "--tool", name, "--target", target]
+
+
+TOOLS = {tool.name: tool for tool in (
+    SweepTool("ct", "passive", ("domain",), "Certificate-transparency subdomains (crt.sh, Cert Spotter fallback)."),
+    SweepTool("archive", "passive", ("domain",), "Hosts seen in the Wayback archive index."),
+    SweepTool("tenant", "passive", ("domain",), "Microsoft Entra tenant ID registered for the domain."),
+    SweepTool("pdns", "passive", ("domain",), "Historical A/AAAA/CNAME records from AlienVault OTX.",
+              needs_env="OTX_API_KEY"),
+    SweepTool("ioc", "passive", ("ip",), "InternetDB ports/hostnames and RIPEstat routing for an IP. "
+              "Queries indexes only; never contacts the IP."),
+    SweepTool("scan-github", "passive", ("github_org",), "Public repositories of a GitHub organization."),
+    SweepTool("subfinder", "passive", ("domain",), "Passive subdomain enumeration across many sources.",
+              binary="subfinder"),
+    SweepTool("amass", "passive", ("domain",), "Passive subdomain, ASN and netblock enumeration.", binary="amass"),
+    SweepTool("harvester", "passive", ("domain",), "theHarvester: hostnames and contact counts from search sources.",
+              binary="harvester"),
+    SweepTool("gau", "passive", ("domain",), "Archived URLs; keeps public documentation and metadata paths.",
+              binary="gau"),
+    SweepTool("dnstwist", "passive", ("domain",), "Registered lookalike domains of the root brand domain.",
+              binary="dnstwist"),
+    SweepTool("cloud_enum", "passive", ("domain",), "Cloud storage and web apps named after the organization.",
+              binary="cloud_enum"),
+    SweepTool("trufflehog", "passive", ("repository",), "Unverified secret patterns in a public Git repository; "
+              "matches are masked before storage.", binary="trufflehog"),
+    SweepTool("dnsx", "active", ("domain",), "Resolve a host's A/AAAA/CNAME records."),
+    SweepTool("httpx", "active", ("domain", "ip"), "HTTPS root fingerprint: status, title, technologies, TLS.",
+              binary="httpx"),
+    SweepTool("probe", "active", ("domain", "ip"), "GhostRecon HTTPS probe: certificate, root page, robots, "
+              "sitemap, security.txt, favicon."),
+    SweepTool("nmap", "active", ("ip",), "TCP connect scan with service detection (nmap -sT -sV, top 1000 ports).",
+              binary="nmap"),
+)}
+
+
+def available(mode):
+    """Return (usable tools, {name: reason unavailable}) for this machine and mode."""
+    usable, missing = {}, {}
+    for name, tool in TOOLS.items():
+        if tool.tier == "active" and mode != "active":
+            missing[name] = "active tools need --mode active"
+        elif tool.needs_env and not os.getenv(tool.needs_env):
+            missing[name] = f"set {tool.needs_env}"
+        elif tool.binary and not kali_runner.locate(tool.binary):
+            missing[name] = f"{tool.binary} is not installed"
+        else:
+            usable[name] = tool
+    return usable, missing

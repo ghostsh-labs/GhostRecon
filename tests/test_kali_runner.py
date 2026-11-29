@@ -102,7 +102,7 @@ def test_nmap_run_builds_fixed_argv_and_parses_xml(case, monkeypatch, capsys):
     installed(monkeypatch, "nmap")
     calls = fake_tool(monkeypatch, NMAP_XML)
     assert run(case, "collect", "--mode", "active", "--tool", "nmap", "--target", "1.1.1.1", "--ports", "22,443") == 0
-    assert calls[0]["argv"] == ["/usr/bin/nmap", "-Pn", "-sV", "-T4", "--host-timeout", "18m", "-p", "22,443",
+    assert calls[0]["argv"] == ["/usr/bin/nmap", "-Pn", "-sT", "-sV", "-T3", "--host-timeout", "18m", "-p", "22,443",
                                 "-oX", "-", "1.1.1.1"]
     assert result(capsys)["facts"]["services"] == [{"protocol": "tcp", "port": 443, "service": "https"}]
     assert run(case, "collect", "--mode", "active", "--tool", "nmap", "--target", "1.1.1.1", "--ports", "22;rm") == 1

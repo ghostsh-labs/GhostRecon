@@ -137,16 +137,18 @@ def command(name, target, work, *, ports=None, sources=None, keyword=None, repo=
     if name == "trufflehog":
         return [*repository_source(repo), "--json", "--no-verification", "--no-update"], None
     if name == "dnsx":
-        return ["-silent", "-json", "-a", "-aaaa", "-cname", "-resp", "-disable-update-check"], (target + "\n").encode()
+        return ["-silent", "-json", "-a", "-aaaa", "-cname", "-resp", "-rl", "10", "-disable-update-check"], \
+            (target + "\n").encode()
     if name == "httpx":
         authority = f"[{target}]" if ":" in target else target
-        # No redirect following: the evidence must describe the approved host's HTTPS root.
+        # No redirect following: the evidence must describe the approved host's HTTPS root. -rl 2 matches GHOST.
         return ["-u", "https://" + authority, "-json", "-silent", "-status-code", "-title", "-tech-detect", "-ip",
-                "-tls-grab", "-no-color", "-disable-update-check", "-timeout", "15"], None
+                "-tls-grab", "-no-color", "-disable-update-check", "-timeout", "15", "-rl", "2"], None
     if name == "nmap":
         family = ["-6"] if ip(target).version == 6 else []
         selection = ["-p", ports] if ports else ["--top-ports", "1000"]
-        return [*family, "-Pn", "-sV", "-T4", "--host-timeout", "18m", *selection, "-oX", "-", target], None
+        # TCP connect scan (no raw packets, no root) with service detection at a polite timing template.
+        return [*family, "-Pn", "-sT", "-sV", "-T3", "--host-timeout", "18m", *selection, "-oX", "-", target], None
     raise ValueError(f"GhostRecon cannot run {name}")
 
 
