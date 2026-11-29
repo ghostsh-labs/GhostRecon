@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"ghostrecon/db"
 	"ghostrecon/intake"
@@ -26,6 +28,37 @@ type Bridge struct {
 }
 
 var artifactID = regexp.MustCompile("^[a-f0-9]{64}$")
+
+const (
+	// CommandTimeout bounds quick state operations. RunTimeout leaves room for slow
+	// providers (Wayback, crt.sh) plus the collector's retry backoff.
+	CommandTimeout = 75 * time.Second
+	RunTimeout     = 150 * time.Second
+	maxDiagnostic  = 400
+)
+
+// diagnostic returns the reason ghostrecon.py printed on its "GhostRecon: " stderr line.
+// Python scrubs credentials before printing; this strips control characters and bounds the length.
+func diagnostic(stderr []byte) (intake.Message, bool) {
+	lines := strings.Split(strings.TrimSpace(string(stderr)), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		reason, found := strings.CutPrefix(strings.TrimSpace(lines[i]), "GhostRecon: ")
+		if !found || reason == "" {
+			continue
+		}
+		reason = strings.Map(func(r rune) rune {
+			if unicode.IsPrint(r) {
+				return r
+			}
+			return -1
+		}, reason)
+		if runes := []rune(reason); len(runes) > maxDiagnostic {
+			reason = string(runes[:maxDiagnostic])
+		}
+		return intake.Message(reason), true
+	}
+	return "", false
+}
 
 func (b Bridge) Snapshot(ctx context.Context) (json.RawMessage, error) {
 	return b.call(ctx, "status")
@@ -94,7 +127,11 @@ func (b Bridge) caseCall(ctx context.Context, slug string, payload []byte, args 
 	if slug != "" && slug != "legacy" && !db.ValidSlug(slug) {
 		return nil, intake.ErrInvalid
 	}
-	ctx, cancel := context.WithTimeout(ctx, 75*time.Second)
+	timeout := CommandTimeout
+	if len(args) > 0 && args[0] == "run" {
+		timeout = RunTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	command := []string{"-I", "-B", "-c",
 		"import runpy,sys; from pathlib import Path; path=sys.argv.pop(1); sys.path.insert(0,str(Path(path).parent)); runpy.run_path(path,run_name='__main__')",
@@ -119,13 +156,28 @@ func (b Bridge) caseCall(ctx context.Context, slug string, payload []byte, args 
 	for _, env := range os.Environ() {
 		name := strings.ToUpper(strings.SplitN(env, "=", 2)[0])
 		// The collector needs system configuration, never inherited service credentials.
-		if slices.Contains([]string{"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "SYSTEMDRIVE", "LANG"}, name) {
+		if slices.Contains([]string{"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "SYSTEMDRIVE", "LANG",
+			"SSL_CERT_FILE", "SSL_CERT_DIR"}, name) {
 			cmd.Env = append(cmd.Env, env)
 		}
 	}
 	data, err := cmd.Output()
-	if err != nil || !json.Valid(data) {
-		return nil, errors.New("GhostRecon operation rejected or unavailable")
+	if err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return nil, intake.Message(fmt.Sprintf("GhostRecon did not finish within %s. The provider may be slow; retry later.", timeout))
+		}
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			if message, ok := diagnostic(exit.Stderr); ok {
+				return nil, message
+			}
+			return nil, intake.Message(fmt.Sprintf("ghostrecon.py exited with status %d without a diagnostic.", exit.ExitCode()))
+		}
+		// Typically the interpreter is missing: exec: "python": executable file not found in $PATH.
+		return nil, intake.Message(fmt.Sprintf("Cannot run %s (%v). Start the dashboard with -python set to your Python 3 interpreter.", b.Python, err))
+	}
+	if !json.Valid(data) {
+		return nil, intake.Message("ghostrecon.py returned output that is not JSON.")
 	}
 	return data, nil
 }

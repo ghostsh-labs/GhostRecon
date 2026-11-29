@@ -61,7 +61,7 @@ def indicators(source, facts):
                               ("url_references", "url_reference", "Published reference with unverified reachability")):
         for value in facts.get(key, []):
             yield kind, value, notes
-    if source == "import-httpx":
+    if source in {"import-httpx", "run-httpx"}:
         for value in facts.get("observations", []):
             yield "ip", value["address"], "Imported HTTPS observation"
             if value.get("certificate_sha256"):

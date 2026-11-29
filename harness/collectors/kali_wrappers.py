@@ -14,7 +14,7 @@ from ..recon import clean_domain, clean_facts, dns_facts, json_response, observa
 from ..scope import domain, endpoint, ip
 from ..secrets import detect, digest, scrub
 
-BINARIES = ("subfinder", "amass", "theHarvester", "gau", "dnsx", "httpx", "httpx-toolkit", "nmap",
+BINARIES = ("subfinder", "amass", "theHarvester", "gau", "getallurls", "dnsx", "httpx", "httpx-toolkit", "nmap",
             "trufflehog", "cloud_enum", "dnstwist")
 PASSIVE_TOOLS = ("subfinder", "gau", "harvester", "trufflehog", "amass", "cloud_enum", "dnstwist")
 ACTIVE_TOOLS = ("dnsx", "httpx", "nmap")
@@ -189,6 +189,32 @@ def httpx_metadata(scope, target, text, network, known):
     return {"host": target, "observations": observations[:20]}
 
 
+def dnsx_records(scope, target, text):
+    """Project dnsx JSONL for one host. Answers are observations; nothing here opens a connection."""
+    addresses = {4: set(), 6: set()}
+    aliases = set()
+    seen = False
+    for record in record_stream(text):
+        if not isinstance(record, dict):
+            continue
+        if clean_domain(str(record.get("host", ""))) != target:
+            raise ValueError("dnsx evidence refers to a different host than the target")
+        seen = True
+        for key in ("a", "aaaa"):
+            for value in record.get(key) or []:
+                if address := kali_imports.safe_ip(value, scope):
+                    addresses[ip(address).version].add(address)
+        for value in record.get("cname") or []:
+            if isinstance(value, str) and (name := kali_imports.safe_name(value, scope)):
+                aliases.add(name)
+    if not seen:
+        raise ValueError(f"dnsx returned no DNS records for {target}")
+    observed = sorted(addresses[4]) + sorted(addresses[6])
+    return {"host": target, "a": sorted(addresses[4])[:30], "aaaa": sorted(addresses[6])[:30],
+            "hostnames": sorted(aliases)[:30],
+            "indicators": [{"kind": "ip", "value": value} for value in observed[:60]]}
+
+
 def import_evidence(tool, scope, target, raw, *, network=None):
     """Project selected fields only. The evidence digest covers the original stream."""
     text = raw.decode("utf-8-sig")
@@ -212,6 +238,8 @@ def import_evidence(tool, scope, target, raw, *, network=None):
         facts = kali_imports.cloud_enum(scope, text)
     elif tool == "dnstwist":
         facts = kali_imports.dnstwist(scope, target, text)
+    elif tool == "dnsx":
+        facts = dnsx_records(scope, target, text)
     else:
         raise ValueError("Unsupported import format")
     return clean_facts(facts, known), digest(raw), rows, tool

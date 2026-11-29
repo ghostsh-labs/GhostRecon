@@ -33,6 +33,7 @@ function scoped(slug, route, body) {
 
 function selectCase(slug) {
   selected = slug;
+  watchRuns(slug);
   const url = new URL(window.location);
   url.searchParams.set("case", slug);
   window.history.replaceState(null, "", url);
@@ -69,6 +70,10 @@ async function refresh() {
   const alerts = slug === "legacy" ? [] : await api("cases/" + encodeURIComponent(slug) + "/overlaps");
   if (turn !== revision) return;
   selected = slug;
+  watchRuns(slug);
+  const url = new URL(window.location);
+  url.searchParams.set("case", slug);
+  window.history.replaceState(null, "", url);
   selector.replaceChildren(new Option("Single workspace", "legacy"),
     ...cases.map(item => new Option(item.title, item.slug)));
   selector.value = slug;
@@ -134,5 +139,6 @@ createForm.addEventListener("submit", async event => {
     button.disabled = false;
   }
 });
-bindRun(document.querySelector("#run"), (route, body) => scoped(selected, route, body), refresh, report);
+const watchRuns = bindRun(document.querySelector("#run"), scoped, reload, report);
+watchRuns(selected);
 reload();

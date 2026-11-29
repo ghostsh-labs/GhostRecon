@@ -29,15 +29,38 @@ METADATA = {
 }
 MAX_BYTES = 1024 * 1024
 TIMEOUT = 8
+# Measured: the Wayback CDX index routinely takes 10-20 s before its first byte, and crt.sh
+# slows down sharply for large domains. Target hosts keep the short default.
+SLOW_PROVIDERS = {ct_passive.HOST: 30, "web.archive.org": 30, "otx.alienvault.com": 20}
+RETRY_STATUS = {429, 500, 502, 503, 504}
+RETRY_DELAYS = (2, 5)
+RETRY_AFTER_CAP = 15
+
+
+def request_timeout(host):
+    return SLOW_PROVIDERS.get(host, TIMEOUT)
+
+
+def retry_after(headers):
+    for key, value in headers:
+        if key.lower() == "retry-after" and value.strip().isdigit():
+            return int(value.strip())
+    return None
 
 
 class PinnedHTTPS(http.client.HTTPSConnection):
     def __init__(self, host, address):
-        super().__init__(host, port=443, timeout=TIMEOUT, context=ssl.create_default_context())
+        super().__init__(host, port=443, timeout=request_timeout(host), context=ssl.create_default_context())
         self.address = address
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+
     def connect(self):
-        connected = socket.create_connection((str(self.address), 443), timeout=TIMEOUT)
+        connected = socket.create_connection((str(self.address), 443), timeout=self.timeout)
         try:
             self.sock = self._context.wrap_socket(connected, server_hostname=self.host)
         except BaseException:
@@ -55,7 +78,8 @@ class Network:
         zone = {"web.archive.org": "archive.org", "stat.ripe.net": "ripe.net",
                 "api.github.com": "github.com", "internetdb.shodan.io": "shodan.io",
                 "login.microsoftonline.com": "microsoftonline.com",
-                "otx.alienvault.com": "alienvault.com", "search.censys.io": "censys.io"}.get(host, host)
+                "otx.alienvault.com": "alienvault.com", "search.censys.io": "censys.io",
+                "api.certspotter.com": "certspotter.com"}.get(host, host)
         if (subject == zone or subject.endswith("." + zone) or self.scope.includes(host)
                 or self.scope.excluded(host)):
             raise ValueError("OSINT provider overlaps investigation scope")
@@ -84,7 +108,7 @@ class Network:
             else:
                 raise ValueError("Credentials are restricted to fixed provider endpoints")
         self.mark_request()
-        deadline = time.monotonic() + TIMEOUT
+        deadline = time.monotonic() + request_timeout(host)
         with PinnedHTTPS(host, address) as connection:
             connection.request(method, path, headers=headers)
             with connection.getresponse() as response:
@@ -98,6 +122,28 @@ class Network:
                     if len(chunks) > MAX_BYTES:
                         raise ValueError("Response exceeds GhostRecon's evidence limit")
                 raise ValueError("Evidence collection timed out")
+
+    def fetch(self, host, address, method, path, **options):
+        """Request a fixed OSINT provider, retrying transient failures with backoff.
+
+        Only provider endpoints use this. Direct requests to investigation targets stay single-shot.
+        """
+        for delay in (*RETRY_DELAYS, None):
+            try:
+                exchange = self.request(host, address, method, path, **options)
+            except (TimeoutError, socket.timeout, ConnectionError):
+                if delay is None:
+                    raise
+            else:
+                status, headers, _ = exchange
+                if status not in RETRY_STATUS or delay is None:
+                    return exchange
+                wait = retry_after(headers)
+                if wait is not None:
+                    if wait > RETRY_AFTER_CAP:
+                        return exchange
+                    delay = max(delay, wait)
+            time.sleep(delay)
 
     def passive(self, source, kind, value):
         host, path, kinds = PASSIVE[source]
@@ -117,8 +163,8 @@ class Network:
         else:
             query = {"resource": value}
         path += "?" + urlencode(query)
-        exchange = self.request(host, self.provider_address(host, value), "GET", path)
-        result = json_response(exchange)
+        exchange = self.fetch(host, self.provider_address(host, value), "GET", path)
+        result = json_response(exchange, host)
         # Project typed facts only. Evidence content and returned URLs stay in memory.
         if source == "archive":
             from urllib.parse import urlsplit
@@ -133,6 +179,8 @@ class Network:
             facts = [{"repository": row["name"], "fork": row["fork"] is True} for row in result[:20]
                      if row["private"] is False and re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", row["name"])]
         else:
+            if not result["data"].get("prefix"):
+                raise ValueError(f"RIPEstat reports no announced prefix covering {value}")
             facts = {"prefix": str(ipaddress.ip_network(result["data"]["prefix"])),
                      "asns": [int(asn) for asn in result["data"]["asns"]]}
         return observation(host, exchange, facts)
@@ -140,8 +188,8 @@ class Network:
     def dns(self, host, record, *, for_connection=False):
         self.require_active(host)
         path = "/resolve?" + urlencode({"name": host + ".", "type": record})
-        exchange = self.request("dns.google", ip("8.8.8.8"), "GET", path)
-        data = json_response(exchange)
+        exchange = self.fetch("dns.google", ip("8.8.8.8"), "GET", path)
+        data = json_response(exchange, "dns.google")
         if data["Status"] not in (0, 3) or data.get("TC") is True:
             raise ValueError("DNS provider returned an error")
         rows = data.get("Answer", [])
@@ -250,10 +298,20 @@ def clean_domain(value):
         return ""
 
 
-def json_response(exchange):
+class ProviderHTTPError(ValueError):
+    def __init__(self, status, host=""):
+        source = host or "Provider"
+        hint = {429: " (rate limited; wait and retry)", 401: " (authentication required)",
+                403: " (access denied)"}.get(status, " (provider unavailable; retry later)" if status >= 500 else "")
+        super().__init__(f"{source} returned HTTP {status}{hint}")
+        self.status = status
+        self.host = host
+
+
+def json_response(exchange, host=""):
     status, _, body = exchange
     if status != 200:
-        raise ValueError("Intelligence provider returned an unsuccessful response")
+        raise ProviderHTTPError(status, host)
     return json.loads(body)
 
 

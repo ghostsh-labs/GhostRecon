@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"mime"
+	"net"
 	"net/http"
 
 	"ghostrecon/intake"
@@ -56,6 +57,7 @@ func newHandler(backend Backend, host string, cases *caseRoutes) http.Handler {
 		result, err := backend.Snapshot(r.Context())
 		reply(w, result, err)
 	})
+	registerRuns(mux, host, backend, cases)
 	mux.HandleFunc("POST /api/run", func(w http.ResponseWriter, r *http.Request) {
 		var request intake.Run
 		if !decode(w, r, &request, host) {
@@ -95,17 +97,27 @@ func newHandler(backend Backend, host string, cases *caseRoutes) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
-		if r.Host != host {
-			http.Error(w, "Unexpected dashboard host", http.StatusForbidden)
+		if !allowedHost(host, r.Host) {
+			http.Error(w, "Unexpected dashboard host. Open http://"+host+"/ instead.", http.StatusForbidden)
 			return
 		}
 		mux.ServeHTTP(w, r)
 	})
 }
 
+// allowedHost accepts the bound loopback address and its "localhost" alias on the same port.
+// Any other Host value (for example a rebinding attacker's domain) is still rejected.
+func allowedHost(host, requested string) bool {
+	if requested == host {
+		return true
+	}
+	ip, port, err := net.SplitHostPort(host)
+	return err == nil && net.ParseIP(ip).IsLoopback() && requested == net.JoinHostPort("localhost", port)
+}
+
 func decode(w http.ResponseWriter, r *http.Request, value any, host string) bool {
 	content, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if r.Header.Get("Origin") != "http://"+host || content != "application/json" {
+	if !allowedHost(host, r.Host) || r.Header.Get("Origin") != "http://"+r.Host || content != "application/json" {
 		http.Error(w, "Expected same-origin JSON", http.StatusForbidden)
 		return false
 	}
@@ -124,9 +136,20 @@ func reply(w http.ResponseWriter, result json.RawMessage, err error) {
 		if errors.Is(err, intake.ErrInvalid) {
 			code = http.StatusBadRequest
 		}
-		http.Error(w, "GhostRecon request rejected or unavailable", code)
+		http.Error(w, publicError(err), code)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Write(result)
+}
+
+func publicError(err error) string {
+	var message intake.Message
+	if errors.As(err, &message) {
+		return message.Error()
+	}
+	if errors.Is(err, intake.ErrInvalid) {
+		return "Invalid request. Check the selected options and input."
+	}
+	return "GhostRecon could not complete the operation. Check the case configuration and input."
 }

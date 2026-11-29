@@ -30,6 +30,18 @@ def forbidden(*args, **kwargs):
     pytest.fail("Unexpected network or subprocess call")
 
 
+def test_pinned_https_closes_when_request_fails(monkeypatch):
+    connection = recon.PinnedHTTPS("example.test", "192.0.2.10")
+    closed = []
+    monkeypatch.setattr(connection, "close", lambda: closed.append(True))
+
+    with pytest.raises(TimeoutError), connection as opened:
+        assert opened is connection
+        raise TimeoutError
+
+    assert closed == [True]
+
+
 def exchange(data):
     return 200, [], json.dumps(data).encode()
 

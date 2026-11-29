@@ -6,7 +6,7 @@ import subprocess
 import pytest
 
 import ghostrecon
-from harness import reasoning
+from harness import reasoning, recon
 from harness.collectors import github_leaks
 from harness.recon import Network
 
@@ -45,9 +45,12 @@ def test_ct_retries_deduplicates_and_records_digest(case, monkeypatch, capsys):
             {"name_value": "other.example.test\nwww.example.test"},
         ]).encode()
 
+    delays = []
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [(0, 0, 0, "", ("1.1.1.1", 443))])
     monkeypatch.setattr(Network, "request", request)
+    monkeypatch.setattr(recon.time, "sleep", delays.append)
     assert run(case, "run", "--source", "ct", "--kind", "domain", "--seed", "example.test") == 0
+    assert delays == [recon.RETRY_DELAYS[0]]
     record_id = output(capsys)["artifact"]
     planner = json.loads((case / "planner.json").read_text())
     artifact = planner["artifacts"][record_id]
@@ -193,7 +196,7 @@ def test_engine_stdio_isolated_from_case(case, monkeypatch, engine):
     def proc(command, **kwargs):
         assert command[0] == engine + ".exe"
         assert kwargs["cwd"] != str(case)
-        assert kwargs["stderr"] == subprocess.DEVNULL
+        assert kwargs["stderr"] == subprocess.PIPE
         assert json.loads(kwargs["input"]) == {"graph": "masked"}
         if engine == "claude":
             assert "--restricted" in command and command[command.index("--tools") + 1] == ""
@@ -204,6 +207,17 @@ def test_engine_stdio_isolated_from_case(case, monkeypatch, engine):
 
     monkeypatch.setattr(reasoning.subprocess, "run", proc)
     assert reasoning.invoke(engine, {"graph": "masked"}) == "model response"
+
+
+def test_engine_failure_reports_scrubbed_diagnostic(monkeypatch):
+    token = "ghp_" + "b" * 30
+    monkeypatch.setattr(reasoning.shutil, "which", lambda name: name)
+    monkeypatch.setattr(reasoning.subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(
+        command, 1, stdout=b"", stderr=f"warning\nInvalid API key {token}\n".encode()))
+    with pytest.raises(ValueError) as caught:
+        reasoning.invoke("claude", {"graph": "masked"})
+    assert "status 1: Invalid API key [redacted]" in str(caught.value)
+    assert token not in str(caught.value)
 
 
 def test_legacy_state_loads_with_empty_planning_collections(case):

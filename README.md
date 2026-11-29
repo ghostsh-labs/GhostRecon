@@ -24,12 +24,12 @@ On Kali, run the launcher from the repository root. It builds the dashboard when
 ./scripts/kali-stop.sh
 ~~~
 
-Open http://127.0.0.1:8788/. The launcher listens on loopback and writes **ghostrecon-ui.log** and **ghostrecon-ui.pid** in the repository root. Set **GHOSTRECON_PORT** to use a different loopback port or **GHOSTRECON_PYTHON** to select a Python executable.
+Open http://127.0.0.1:8788/ or http://localhost:8788/. The launcher listens on loopback and writes **ghostrecon-ui.log** and **ghostrecon-ui.pid** in the repository root. Set **GHOSTRECON_PORT** to use a different loopback port or **GHOSTRECON_PYTHON** to select a Python executable.
 
 ## Investigation workflow
 
 - Passive mode queries fixed third-party CT, archive-index, routing-registry and public repository inventory endpoints. Import authorized passive DNS, organization, breach and infrastructure summaries with **ingest-intel**. [GitHub organization repository API](https://docs.github.com/en/rest/repos/repos#list-organization-repositories)
-- Active mode requires **--mode active** and a matching entry in **state/scope.json**. Rules accept exact domains, suffix wildcards, IP addresses and CIDRs. Exclusions take priority. The default allow list is empty. For an approved domain, run **python ghostrecon.py run --mode active --kind domain --seed example.org --source dns --record MX**.
+- Active mode requires **--mode active** and a matching entry in the scope (**state/scope.json**, or **cases/SLUG/scope.json** for a named case). Manage it with **scope show**, **scope add RULE...** and **scope remove RULE...**, adding **--exclude** to edit exclusions and **--case SLUG** for a named case. Rules accept exact domains, suffix wildcards (*.example.org), IP addresses and CIDRs. Exclusions take priority. The default allow list is empty. For an approved domain, run **python ghostrecon.py run --mode active --kind domain --seed example.org --source dns --record MX**.
 - Active sources include DNS A, AAAA, CNAME, MX, TXT and NS, HTTPS HEAD technology summaries, verified TLS certificate SANs, and GET for robots.txt, sitemap.xml, security.txt and .well-known/security.txt. TXT and public metadata projections store counts or status and masked credential matches.
 - Use **python ghostrecon.py plan** to export the planner instructions and masked graph for analyst review.
 - Use **finding ARTIFACT_ID exposed_service** to open triage for a recorded observation. Use **infer --related ARTIFACT_ID --category infrastructure_link --kind domain --seed example.org** to save a correlation. Use **triage FINDING_ID confirmed_exposure --escalate** to record a local IR escalation after reviewing the evidence.
@@ -74,24 +74,44 @@ python .\ghostrecon.py export-iocs --format csv | Out-File -Encoding utf8 .\iocs
 
 **export-iocs** emits the same seven fields in JSON and CSV. Domains and subdomains use the **domain** type. Published URL references use **url_reference**, and successful HTTPS observations use **url**. Exposure rows carry their triage state. Infrastructure correlations marked inferred are excluded. **first_seen** records the UTC date GhostRecon first saved the observation. Historical records without a saved date export a blank field.
 
-## Kali tool availability and evidence adapters
+## Kali tools
 
-~~~powershell
-python .\ghostrecon.py kali-check
-python .\ghostrecon.py collect --tool subfinder --target example.org
-python .\ghostrecon.py collect --tool gau --target example.org
-python .\ghostrecon.py collect --mode active --tool dnsx --target www.example.org
-python .\ghostrecon.py collect --mode active --tool httpx --target www.example.org
-Get-Content -Raw .\reviewed-subfinder.jsonl | python .\ghostrecon.py collect --tool subfinder --target example.org --stdin
-Get-Content -Raw .\reviewed-gau.txt | python .\ghostrecon.py collect --tool gau --target example.org --stdin
-Get-Content -Raw .\reviewed-harvester.jsonl | python .\ghostrecon.py collect --tool harvester --target example.org --stdin
-Get-Content -Raw .\reviewed-nmap.xml | python .\ghostrecon.py collect --mode active --tool nmap --target APPROVED_PUBLIC_IP --stdin
-python .\ghostrecon.py run --preset kali-passive --dry-run
+~~~sh
+python3 ghostrecon.py kali-check
+python3 ghostrecon.py collect --tool subfinder --target example.org
+python3 ghostrecon.py collect --tool amass --target example.org
+python3 ghostrecon.py collect --tool harvester --target example.org --sources crtsh,otx,urlscan
+python3 ghostrecon.py collect --tool gau --target example.org
+python3 ghostrecon.py collect --tool dnstwist --target example.org
+python3 ghostrecon.py collect --tool cloud_enum --target example.org --keyword example
+python3 ghostrecon.py collect --tool trufflehog --target example.org --repo https://github.com/ORG/REPO
+
+python3 ghostrecon.py scope add www.example.org 203.0.113.10
+python3 ghostrecon.py collect --mode active --tool dnsx --target www.example.org
+python3 ghostrecon.py collect --mode active --tool httpx --target www.example.org
+python3 ghostrecon.py collect --mode active --tool nmap --target 203.0.113.10 --ports 22,80,443
 ~~~
 
-**kali-check** reports which optional executables are on PATH. Live **collect** actions use GhostRecon's CT, archive, scoped DNS and pinned HTTPS clients. **--stdin** accepts reviewed Subfinder JSONL, gau URL lists, theHarvester JSON or JSONL, HTTPX JSONL, and single-host Nmap XML. HTTPX and Nmap imports also require explicit active mode and a matching case scope. [theHarvester report formats](https://github.com/laramies/theHarvester/wiki/Results-and-Local-Data) · [Nmap XML fields](https://nmap.org/book/output-formats-xml-output.html)
+**collect** runs the installed tool with a fixed argument list (no shell), digests its output and stores the same bounded, typed fields as a **--stdin** import. The result JSON includes the projected **facts** and a **tool** block with the binary, exit status, duration and whether a timeout or the 16 MiB output cap was hit. Long-running enumerators (subfinder, amass, gau, cloud_enum, trufflehog, dnsx, httpx) keep the complete lines gathered before **--timeout**. nmap, dnstwist and theHarvester must finish. The tool runs before the case lock is taken, so a long scan doesn't block the dashboard.
 
-Imports retain bounded, typed fields with a SHA-256 digest of the input. The gau adapter retains only standard public documentation and metadata paths. TheHarvester imports retain hostnames and a contact count. **collect** makes no model calls.
+| Tool | Binary looked up | Debian/Kali package | Default timeout |
+| --- | --- | --- | --- |
+| subfinder | subfinder | subfinder | 600 s |
+| amass | amass (enum -passive) | amass | 900 s |
+| harvester | theHarvester | theharvester | 600 s |
+| gau | gau, getallurls | getallurls | 600 s |
+| dnstwist | dnstwist | dnstwist | 600 s |
+| cloud_enum | cloud_enum (-qs) | cloud-enum | 900 s |
+| trufflehog | trufflehog (needs **--repo**) | trufflehog | 900 s |
+| dnsx | dnsx | dnsx | 60 s |
+| httpx | httpx-toolkit, then ProjectDiscovery httpx | httpx-toolkit | 120 s |
+| nmap | nmap (-Pn -sV, top 1000 ports) | nmap | 1200 s |
+
+Active tools (dnsx, httpx, nmap) need **--mode active** and a target in the case scope, checked before launch. nmap takes a public IP address. GhostRecon skips Debian's unrelated Python **httpx** client and keeps searching PATH for ProjectDiscovery's. When subfinder, gau, dnsx or httpx is missing, **collect** uses the built-in crt.sh, Wayback, DNS-over-HTTPS or HTTPS-probe collector and says so in a **note**. Pass **--builtin** to choose the built-in collector directly. Other missing tools report the **apt** package to install.
+
+**--stdin** still imports reviewed output from Subfinder JSONL, gau URL lists, theHarvester JSON or JSONL, dnsx and HTTPX JSONL, and single-host Nmap XML. [theHarvester report formats](https://github.com/laramies/theHarvester/wiki/Results-and-Local-Data) · [Nmap XML fields](https://nmap.org/book/output-formats-xml-output.html)
+
+The gau adapter retains only standard public documentation and metadata paths. TheHarvester runs retain hostnames and a contact count. **collect** makes no model calls.
 
 The planner receives count deltas since the last successful turn and up to eight confirmed artifacts, capped at two per collector with three normalized examples per indicator type. It retains the graph IDs needed for patch proposals. The **kali-passive** and **kali-active** presets load the corresponding playbooks. The model request ceiling is 24 KiB.
 
@@ -140,7 +160,7 @@ python3 ghostrecon.py collect --tool pdns --target example.org --case client-edg
 python3 ghostrecon.py collect --tool cert-pivot --target "$CERT_SHA256" --case campaign-alpha
 ~~~
 
-**pdns** queries AlienVault OTX and retains historical A, AAAA and CNAME records with provider first-seen and last-seen times when available. **OTX_API_KEY** is optional. These are dated observations for timeline and overlap review. [AlienVault OTX passive DNS endpoint](https://github.com/AlienVault-OTX/OTX-Python-SDK/blob/master/IndicatorTypes.py)
+**pdns** queries AlienVault OTX and retains historical A, AAAA and CNAME records with provider first-seen and last-seen times when available. Set **OTX_API_KEY** from a free OTX account: OTX rejects anonymous passive DNS requests with HTTP 429. These are dated observations for timeline and overlap review. [AlienVault OTX passive DNS endpoint](https://github.com/AlienVault-OTX/OTX-Python-SDK/blob/master/IndicatorTypes.py)
 
 **cert-pivot** accepts a 64-character hexadecimal certificate or SPKI SHA-256 hash. Set **CENSYS_API_ID** and **CENSYS_API_SECRET** in the environment for an account with Legacy Search API access. Without both variables, the command reports a successful skip. It records the IPs of matching hosts and the service inventory Censys returned for those hosts. [Censys Search API](https://search.censys.io/api)
 
@@ -168,5 +188,14 @@ trufflehog --no-verification --no-update --json git "file://$APPROVED_CHECKOUT" 
 Amass accepts passive graph lines and JSONL. Cloud imports keep report-level storage and web-app metadata, and reported open storage enters triage as **unverified**. DNSTwist imports retain registered-domain observations and match IPs and MX hosts across cases. HTTPX hostname imports check the current CNAME chain and reported IP against scoped DNS. GhostRecon's **probe** handles live HTTPS collection. **kali-check** reports both executable names, **httpx** and **httpx-toolkit**. [Cloud report output](https://github.com/initstring/cloud_enum/blob/master/enum_tools/utils.py) · [DNSTwist field names](https://github.com/elceef/dnstwist/blob/master/webapp/webapp.html) · [HTTPX output schema](https://pkg.go.dev/github.com/projectdiscovery/httpx/runner#Result)
 
 Use **run --preset NAME --dry-run** to preview a playbook and its bounded evidence context. The five preset names are **passive-footprint-chain**, **cloud-and-code-leaks**, **brand-and-domain-monitoring**, **ioc-and-stix-correlation**, and **active-surface-verification**. The planner ceiling remains 24 KiB.
+
+## Troubleshooting
+
+Every failure prints one line starting with **GhostRecon:** that names the cause, and the dashboard shows the same text in its run status. Set **GHOSTRECON_DEBUG=1** to add the Python traceback on the CLI.
+
+- Passive providers are retried twice with backoff on timeouts and HTTP 429/5xx, honoring short **Retry-After** values. Wayback and crt.sh get 30-second timeouts. When crt.sh is down, CT lookups fall back to Cert Spotter.
+- *outside investigation scope*: authorize the target with **scope add HOST_OR_CIDR** (plus **--case SLUG** for a named case).
+- A tool run that fails reports the tool's exit status and the last line it printed to stderr. If a Kali release changed a flag, that line names it.
+- The dashboard defaults to **python3** on Linux and **python** on Windows. Pass **-python** for another interpreter.
 
 Run **python -m pytest** from the repository root and **go test ./...** and **go vet ./...** from **ghost/**. The browser integration test uses Playwright Chromium when installed.

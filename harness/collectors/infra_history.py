@@ -35,8 +35,9 @@ def get(network, host, subject, path, credential=None):
         raise ValueError("Infrastructure history requires passive mode")
     address = network.provider_address(host, subject)
     if credential is None:
+        # Anonymous quota errors do not clear on a short retry; report them immediately.
         return network.request(host, address, "GET", path)
-    return network.request(host, address, "GET", path, provider_credential=credential)
+    return network.fetch(host, address, "GET", path, provider_credential=credential)
 
 
 def project(host, exchange, facts, credentials=()):
@@ -74,7 +75,10 @@ def pdns(network, target):
     target = domain(target)
     token = os.getenv("OTX_API_KEY") or None
     exchange = get(network, OTX, target, f"/api/v1/indicators/domain/{target}/passive_dns", token)
-    records = json_response(exchange)["passive_dns"]
+    if not token and exchange[0] in (401, 403, 429):
+        raise ValueError("AlienVault OTX blocks anonymous passive DNS lookups. Create a free OTX account "
+                         "and export OTX_API_KEY before running pdns.")
+    records = json_response(exchange, OTX)["passive_dns"]
     if not isinstance(records, list):
         raise ValueError("Expected passive DNS records")
     rows = set()
@@ -131,7 +135,7 @@ def cert_pivot(network, target, credentials):
         "per_page": HOST_LIMIT,
     }
     exchange = get(network, CENSYS, target, "/api/v2/hosts/search?" + urlencode(query), "Basic " + basic)
-    hits = json_response(exchange)["result"]["hits"]
+    hits = json_response(exchange, CENSYS)["result"]["hits"]
     if not isinstance(hits, list):
         raise ValueError("Expected Censys host observations")
     matches = {}

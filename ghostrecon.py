@@ -4,19 +4,24 @@
 import argparse
 import http.client
 import json
+import os
 import random
 import re
+import socket
+import ssl
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 
 from harness import brief, cases, ioc_export, overlaps, pivots, planner_context, reasoning, run_delta, stix
-from harness.collectors import active_probe, github_leaks, github_remote, infra_history, ioc_enrich, kali_wrappers, tenant_passive
+from harness.collectors import (active_probe, github_leaks, github_remote, infra_history, ioc_enrich, kali_runner,
+                                kali_wrappers, tenant_passive)
 from harness.recon import ACTIVE, DNS_TYPES, MAX_BYTES, PASSIVE, Network, clean_facts
-from harness.scope import Scope, endpoint, ip, seed
+from harness.scope import Rule, Scope, cidr, domain, endpoint, ip, seed
 from harness.secrets import credential_rows, digest, project_credentials, scrub
-from harness.state import STATES, Investigation, lock
+from harness.state import STATES, Investigation, lock, save
 
 ROOT = Path(__file__).resolve().parent
 KINDS = ("domain", "organization", "asn", "ip", "email", "ioc")
@@ -32,7 +37,9 @@ QUESTIONS = {
     "hash-artifact": "What content pivots can be computed from the supplied local file?",
     "import-stix": "What observable is asserted in the supplied STIX bundle?",
     **{f"import-{name}": f"What does the operator-supplied {name} evidence record?"
-       for name in (*kali_wrappers.PASSIVE_TOOLS, "httpx", "nmap")},
+       for name in (*kali_wrappers.PASSIVE_TOOLS, *kali_wrappers.ACTIVE_TOOLS)},
+    **{f"run-{name}": f"What did {name} report when GhostRecon ran it against the target?"
+       for name in (*kali_wrappers.PASSIVE_TOOLS, *kali_wrappers.ACTIVE_TOOLS)},
     "probe": "What does the approved HTTPS host publish at the standard public paths?",
     "github-inventory": "What public repository and gist metadata does GitHub list for this account?",
     "ioc-enrich": "What historical InternetDB observations and routing registrations cover this IOC?",
@@ -119,6 +126,21 @@ def register_parser():
     adapter.add_argument("--target", required=True)
     adapter.add_argument("--mode", choices=("passive", "active"), default="passive")
     adapter.add_argument("--stdin", action="store_true", help="import a reviewed tool output stream")
+    adapter.add_argument("--builtin", action="store_true",
+                         help="use GhostRecon's built-in collector (subfinder, gau, dnsx, httpx) instead of the installed tool")
+    adapter.add_argument("--timeout", type=int, help="seconds before the installed tool is stopped")
+    adapter.add_argument("--ports", help="nmap port selection, such as 22,80,443 or 1-1024 (default: top 1000)")
+    adapter.add_argument("--sources", help="theHarvester source list (default: free sources)")
+    adapter.add_argument("--keyword", help="cloud_enum keyword (default: derived from the target)")
+    adapter.add_argument("--repo", help="trufflehog local path or https:// Git URL")
+    scope_parser = commands.add_parser("scope", allow_abbrev=False, help="show or edit the active collection scope")
+    scope_actions = scope_parser.add_subparsers(dest="scope_command", required=True)
+    for name in ("show", "add", "remove"):
+        action = scope_actions.add_parser(name, allow_abbrev=False)
+        if name != "show":
+            action.add_argument("rules", nargs="+", metavar="RULE", help="domain, *.domain, IP address or CIDR")
+            action.add_argument("--exclude", action="store_true", help="edit the exclusion list instead of the allow list")
+        action.add_argument("--case", dest="case_slug", default=argparse.SUPPRESS)
     commands.add_parser("report", allow_abbrev=False)
     export = commands.add_parser("export-iocs", allow_abbrev=False)
     export.add_argument("--format", choices=("json", "csv", "stix"), default="json")
@@ -169,6 +191,13 @@ def rate_limit(directory, *, jitter=False):
         path.write_text(str(time.time()), encoding="ascii")
 
     return before_request
+
+
+def user_seed(kind, value):
+    try:
+        return seed(kind, value)
+    except ValueError as error:
+        raise ValueError(f"Enter a valid seed for type {kind}: {value[:80]!r} was rejected ({error})") from None
 
 
 def pivot(db, kind, value, source, mode):
@@ -269,7 +298,7 @@ def run(args, db, directory):
         raise ValueError("Supply a seed and its type together")
     if args.record and args.source != "dns":
         raise ValueError("Record type applies only to DNS")
-    value = seed(args.kind, args.seed) if args.seed else None
+    value = user_seed(args.kind, args.seed) if args.seed else None
 
     def validate(mode, source, kind, value):
         if mode == "active" and args.mode != "active":
@@ -348,15 +377,34 @@ def github_inventory(args, db, directory):
     return {"artifacts": records}
 
 
-def collect_adapter(args, db, directory):
+# Tools with a GhostRecon-native equivalent, used when the binary is missing or --builtin is passed.
+BUILTIN = {"subfinder": "crt.sh certificate transparency", "gau": "Wayback archive index",
+           "dnsx": "DNS-over-HTTPS resolver", "httpx": "HTTPS probe"}
+TOOL_OPTIONS = {"ports": "nmap", "sources": "harvester", "keyword": "cloud_enum", "repo": "trufflehog"}
+PROVIDER_TOOLS = {"tenant", "pdns", "cert-pivot"}
+
+
+def check_tool_options(args):
+    for option, tool in TOOL_OPTIONS.items():
+        if getattr(args, option) is not None and args.tool != tool:
+            raise ValueError(f"--{option} applies only to {tool}")
+    if args.stdin and (args.builtin or args.timeout is not None):
+        raise ValueError("--builtin and --timeout apply to tool runs, not --stdin imports")
+    if args.builtin and args.tool not in BUILTIN:
+        raise ValueError(f"{args.tool} has no built-in collector; it runs the installed tool or imports --stdin")
+
+
+def adapter_target(args, scope):
+    """Validate mode, target and scope before any network, file or subprocess I/O."""
     expected = "active" if args.tool in kali_wrappers.ACTIVE_TOOLS else "passive"
     if args.mode != expected:
-        raise ValueError("Collection mode does not match the tool")
-    if args.tool in {"pdns", "cert-pivot"}:
-        return collect_infra_history(args, db, directory)
-    scope = Scope(args.scope or directory / "scope.json")
+        raise ValueError(f"{args.tool} requires --mode {expected}")
     kind = "ip" if args.tool == "nmap" else "domain"
-    value = endpoint(args.target) if args.tool == "httpx" else seed(kind, args.target)
+    try:
+        value = endpoint(args.target) if args.tool == "httpx" else seed(kind, args.target)
+    except ValueError:
+        need = "an IP address (resolve hostnames with dnsx first)" if kind == "ip" else "a domain name"
+        raise ValueError(f"{args.tool} needs {need}; {args.target[:80]!r} was rejected") from None
     if args.tool == "httpx":
         try:
             ip(value)
@@ -370,25 +418,63 @@ def collect_adapter(args, db, directory):
         scope.require(value)
         if args.tool == "nmap":
             kali_wrappers.public_address(scope, value, ip(value))
+    return expected, kind, value
 
+
+def prepare_tool_run(args, scope_path):
+    """Run the installed tool before the case lock is taken, so a long scan never blocks the case."""
+    check_tool_options(args)
+    if args.tool in PROVIDER_TOOLS or args.stdin or args.builtin:
+        return None
+    _, _, value = adapter_target(args, Scope(scope_path))
+    executable = kali_runner.locate(args.tool)
+    if not executable:
+        if args.tool in BUILTIN:
+            return {"fallback": f"{args.tool} is not installed, so GhostRecon used its built-in {BUILTIN[args.tool]} "
+                                f"collector. {kali_runner.install_hint(args.tool)}, or pass --builtin to skip this check."}
+        raise ValueError(kali_runner.missing(args.tool))
+    raw, meta = kali_runner.run(args.tool, value, executable=executable, timeout=args.timeout, ports=args.ports,
+                                sources=args.sources, keyword=args.keyword, repo=args.repo)
+    return {"raw": raw, "meta": meta}
+
+
+def record_tool_evidence(db, tool, edge, facts, sha256, rows, platform):
+    result = observe(db, edge, platform, facts, sha256, rows)
+    if tool == "cloud_enum":
+        for asset in facts["cloud_assets"]:
+            if asset["access"] == "open" and asset["service"] != "azure_webapp":
+                candidate = db.record("artifacts", {"pivot": edge, "confidence": "inferred",
+                                                    "related": result["artifact"],
+                                                    "relationship": "reported_open_storage",
+                                                    "facts": asset})
+                result["findings"].append(db.finding(candidate, "exposed_storage"))
+    return result
+
+
+def collect_adapter(args, db, directory):
+    check_tool_options(args)
+    if args.tool in {"pdns", "cert-pivot"}:
+        if args.mode != "passive":
+            raise ValueError(f"{args.tool} requires --mode passive")
+        return collect_infra_history(args, db, directory)
+    scope = Scope(args.scope or directory / "scope.json")
+    expected, kind, value = adapter_target(args, scope)
     if args.tool == "tenant":
         return collect_tenant(args, db, directory, scope, value)
-    if args.stdin:
-        if args.tool == "dnsx":
-            raise ValueError("DNS collection uses the guarded resolver")
-        network = Network(scope, expected, rate_limit(directory, jitter=True)) if args.tool == "httpx" else None
+
+    run = getattr(args, "tool_run", None) or {}
+    network = Network(scope, expected, rate_limit(directory, jitter=True)) if args.tool == "httpx" else None
+    if "raw" in run:
+        facts, sha256, rows, platform = kali_wrappers.import_evidence(
+            args.tool, scope, value, run["raw"], network=network)
+        edge = pivot(db, kind, value, "run-" + args.tool, expected)
+        result = record_tool_evidence(db, args.tool, edge, facts, sha256, rows, platform)
+        result.update(tool=run["meta"], facts=facts)
+    elif args.stdin:
         facts, sha256, rows, platform = kali_wrappers.import_evidence(
             args.tool, scope, value, read_stdin(), network=network)
         edge = pivot(db, kind, value, "import-" + args.tool, expected)
-        result = observe(db, edge, platform, facts, sha256, rows)
-        if args.tool == "cloud_enum":
-            for asset in facts["cloud_assets"]:
-                if asset["access"] == "open" and asset["service"] != "azure_webapp":
-                    candidate = db.record("artifacts", {"pivot": edge, "confidence": "inferred",
-                                                        "related": result["artifact"],
-                                                        "relationship": "reported_open_storage",
-                                                        "facts": asset})
-                    result["findings"].append(db.finding(candidate, "exposed_storage"))
+        result = record_tool_evidence(db, args.tool, edge, facts, sha256, rows, platform)
     elif args.tool in {"subfinder", "gau"}:
         source = {"subfinder": "ct", "gau": "archive"}[args.tool]
         settings = argparse.Namespace(mode=expected, source=source, kind=kind, record=None)
@@ -399,11 +485,53 @@ def collect_adapter(args, db, directory):
         edge = pivot(db, kind, value, "dns", expected)
         result = observe(db, edge, platform, facts, sha256, rows)
     elif args.tool == "httpx":
-        return probe_host(args, db, directory)
+        result = probe_host(args, db, directory)
     else:
-        raise ValueError("This tool accepts existing evidence through --stdin")
+        raise ValueError(kali_runner.missing(args.tool))
     db.save()
+    if "fallback" in run:
+        result["note"] = run["fallback"]
     return result
+
+
+def scope_rule(value):
+    value = value.strip()
+    try:
+        if "/" in value:
+            rule = cidr(value)
+        elif value.startswith("*."):
+            rule = "*." + domain(value[2:])
+        else:
+            rule = endpoint(value)
+        Rule(rule)
+    except ValueError as error:
+        raise ValueError(f"Invalid scope rule {value[:80]!r}: use a domain, *.domain, IP address or CIDR "
+                         f"({error})") from None
+    return rule
+
+
+def edit_scope(args, path):
+    if args.scope_command == "show":
+        if not path.is_file():
+            raise ValueError(f"No scope file at {path}")
+        Scope(path)
+        return {"scope_file": str(path), **cases.read(path)}
+    if path.is_file():
+        Scope(path)
+    data = cases.read(path, {"investigation": "local investigation", "allow": [], "exclude": []})
+    key = "exclude" if args.exclude else "allow"
+    rules = list(dict.fromkeys(scope_rule(rule) for rule in args.rules))
+    if args.scope_command == "add":
+        changed = [rule for rule in rules if rule not in data[key]]
+        data[key] = data[key] + changed
+    else:
+        changed = [rule for rule in rules if rule in data[key]]
+        if not changed:
+            raise ValueError(f"None of those rules are in the {key} list: {', '.join(data[key]) or 'empty'}")
+        data[key] = [rule for rule in data[key] if rule not in rules]
+    save(path, data)
+    Scope(path)
+    return {"scope_file": str(path), **data, ("added" if args.scope_command == "add" else "removed"): changed}
 
 
 def collect_infra_history(args, db, directory):
@@ -533,7 +661,7 @@ def execute(args, db, directory):
         db.save()
         return {"finding": finding}
 
-    value = seed(args.kind, args.seed)
+    value = user_seed(args.kind, args.seed)
     if args.command == "infer":
         if args.related not in db.planner["artifacts"]:
             raise ValueError("Unknown related artifact")
@@ -578,6 +706,12 @@ def dispatch(args):
     if named and args.scope:
         raise ValueError("Named cases use their own scope file")
     directory = catalog.directory(slug) if named else base
+    scope_path = directory / "scope.json" if named else args.scope or directory / "scope.json"
+    if args.command == "scope":
+        with lock(directory):
+            return edit_scope(args, scope_path)
+    if args.command == "collect":
+        args.tool_run = prepare_tool_run(args, scope_path)
     with lock(directory):
         db = Investigation(directory, named=named)
         if args.command == "diff":
@@ -605,6 +739,40 @@ def dispatch(args):
     return result
 
 
+SCOPE_HINT = (". Authorize the target with: ghostrecon.py scope add HOST_OR_CIDR "
+              "(add --case SLUG for a named case; *.example.org covers subdomains).")
+
+
+def describe_error(error):
+    """One actionable line per failure. Credentials are scrubbed and evidence bodies never appear."""
+    if isinstance(error, ssl.SSLCertVerificationError):
+        reason = f"TLS certificate verification failed: {error.verify_message}"
+    elif isinstance(error, (TimeoutError, socket.timeout)):
+        reason = "Network timeout: the provider or target did not answer in time. Retry later."
+    elif isinstance(error, socket.gaierror):
+        reason = "DNS lookup for the provider failed. Check the VM's network connection and resolver."
+    elif isinstance(error, ConnectionError):
+        reason = f"Connection failed ({type(error).__name__}). Check network access and retry."
+    elif isinstance(error, ssl.SSLError):
+        reason = f"TLS error: {error.reason or error}"
+    elif isinstance(error, json.JSONDecodeError):
+        # The message names the position only; the decoded document stays out of the output.
+        reason = f"Invalid JSON input or provider response ({error.msg}, line {error.lineno} column {error.colno})"
+    elif isinstance(error, KeyError):
+        reason = f"Unexpected data format: missing field {str(error.args[0])[:60]!r}"
+    elif isinstance(error, FileNotFoundError):
+        reason = f"File not found: {error.filename}"
+    elif isinstance(error, subprocess.TimeoutExpired):
+        reason = f"External command timed out after {error.timeout:g}s"
+    elif isinstance(error, http.client.HTTPException):
+        reason = f"Malformed HTTP response ({type(error).__name__}). Retry later."
+    else:
+        reason = str(error) or type(error).__name__
+        if "outside investigation scope" in reason:
+            reason = reason.rstrip(".") + SCOPE_HINT
+    return " ".join(scrub(reason).split())[:400]
+
+
 def main(argv=None):
     args = register_parser().parse_args(argv)
     if args.command == "kali-check":
@@ -613,9 +781,11 @@ def main(argv=None):
     try:
         result = dispatch(args)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError,
-            RecursionError, http.client.HTTPException, subprocess.SubprocessError):
-        # Provider errors, decoder fragments and local paths may contain sensitive evidence.
-        print("GhostRecon rejected the operation or could not complete collection.", file=sys.stderr)
+            RecursionError, http.client.HTTPException, subprocess.SubprocessError) as error:
+        if os.environ.get("GHOSTRECON_DEBUG") == "1":
+            traceback.print_exc()
+        # The dashboard bridge relays the line that starts with this prefix.
+        print("GhostRecon: " + describe_error(error), file=sys.stderr)
         return 1
     if isinstance(result, str):
         sys.stdout.buffer.write((result + "\n").encode("utf-8"))

@@ -37,13 +37,13 @@ def collect(network, subject, value):
         provider = network.provider_address(host, subject)
         if str(provider) == value:
             raise ValueError("Provider address overlaps the IOC")
-        return network.request(host, provider, "GET", path)
+        return network.fetch(host, provider, "GET", path)
 
     exchange = lookup(SHODAN, "/" + value)
     if exchange[0] == 404:
         facts = {"ip": value, "indexed": False}
     else:
-        data = json_response(exchange)
+        data = json_response(exchange, SHODAN)
         if ip(data["ip"]) != address:
             raise ValueError("InternetDB response refers to a different IP")
         facts = {
@@ -55,7 +55,10 @@ def collect(network, subject, value):
     observations.append(observation(SHODAN, exchange, facts))
 
     exchange = lookup(RIPE, "/data/network-info/data.json?" + urlencode({"resource": value}))
-    routing = json_response(exchange)["data"]
+    routing = json_response(exchange, RIPE)["data"]
+    if not routing.get("prefix"):
+        # Unannounced address space: keep the InternetDB observation instead of failing the run.
+        return observations
     prefix = ipaddress.ip_network(routing["prefix"])
     if address not in prefix:
         raise ValueError("RIPEstat returned a prefix outside the IOC")
@@ -64,7 +67,7 @@ def collect(network, subject, value):
     if asns:
         # One registration lookup keeps the operation bounded for multi-origin prefixes.
         exchange = lookup(RIPE, "/data/as-overview/data.json?" + urlencode({"resource": asns[0]}))
-        registration = json_response(exchange)["data"]
+        registration = json_response(exchange, RIPE)["data"]
         if seed("asn", str(registration["resource"])) != asns[0]:
             raise ValueError("RIPEstat returned an unexpected ASN")
         holder = registration.get("holder")

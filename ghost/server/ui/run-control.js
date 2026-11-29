@@ -9,7 +9,7 @@ const sources = {
     "well-known": [".well-known/security.txt", "domain", "ip"]}
 };
 
-export function bindRun(form, post, refresh, report) {
+export function bindRun(form, scoped, reload, report) {
   const {mode, source, kind, seed, record, consent} = form.elements;
   function updateKind() {
     kind.replaceChildren(...sources[mode.value][source.value].slice(1).map(value => new Option(value, value)));
@@ -26,20 +26,68 @@ export function bindRun(form, post, refresh, report) {
   mode.addEventListener("change", updateMode);
   source.addEventListener("change", updateKind);
   updateMode();
+  const output = document.querySelector("#run-status");
+  const submit = form.querySelector("button");
+  let selected = "";
+  let generation = 0;
+  let timer;
+  let previous;
+  submit.disabled = true;
+
+  function display(job) {
+    const label = sources.passive[job.source]?.[0] || sources.active[job.source]?.[0];
+    const running = job.state === "running";
+    const elapsed = Math.max(0, Math.floor(((running ? Date.now() : Date.parse(job.finished)) - Date.parse(job.started)) / 1000));
+    const title = {running: "Running", completed: "Completed", failed: "Failed"}[job.state];
+    output.dataset.state = job.state;
+    output.textContent = title ? `${title} | ${label} | ${elapsed}s${job.message ? " | " + job.message : ""}` : "Idle | Ready to run";
+    submit.disabled = running;
+    submit.textContent = running ? "Running..." : "Run pivot";
+    if (job.state === "completed" && previous?.state === "running") reload();
+    previous = job;
+  }
+
+  async function poll(turn) {
+    try {
+      const job = await scoped(selected, "runs");
+      if (turn === generation) display(job);
+    } catch (error) {
+      if (turn === generation) {
+        submit.disabled = true;
+        output.textContent = "Run status unavailable. Reconnecting...";
+      }
+    } finally {
+      if (turn === generation) timer = setTimeout(() => poll(turn), 1500);
+    }
+  }
+
   form.addEventListener("submit", async event => {
     event.preventDefault();
-    const submit = form.querySelector("button");
+    if (!selected || submit.disabled) return;
+    const turn = ++generation;
+    clearTimeout(timer);
     submit.disabled = true;
-    report("Collecting evidence…");
+    output.textContent = "Starting...";
     try {
-      await post("run", {mode: mode.value, source: source.value, kind: kind.value,
+      const job = await scoped(selected, "runs", {mode: mode.value, source: source.value, kind: kind.value,
         seed: seed.value.trim(), record: source.value === "dns" ? record.value : ""});
-      await refresh();
-      report("Observation recorded.");
+      if (turn === generation) { report(""); display(job); }
     } catch (error) {
-      report(error.message, true);
+      if (turn === generation) report(error.message, true);
     } finally {
-      submit.disabled = false;
+      if (turn === generation) poll(turn);
     }
   });
+
+  return slug => {
+    if (slug === selected) return;
+    clearTimeout(timer);
+    selected = slug;
+    previous = undefined;
+    const turn = ++generation;
+    submit.disabled = true;
+    submit.textContent = "Run pivot";
+    output.textContent = "Checking run status...";
+    if (slug) poll(turn);
+  };
 }

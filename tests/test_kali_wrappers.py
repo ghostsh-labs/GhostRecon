@@ -75,7 +75,7 @@ def test_dnsx_uses_checked_cnames_and_addresses(case, monkeypatch, capsys):
 
     monkeypatch.setattr(Network, "request", request)
     monkeypatch.setattr(subprocess, "run", forbidden)
-    assert run(case, "collect", "--tool", "dnsx", "--target", "www.example.test", "--mode", "active") == 1
+    assert run(case, "collect", "--tool", "dnsx", "--target", "www.example.test", "--mode", "active", "--builtin") == 1
 
 
 def test_subfinder_dedupes_and_hashes_reviewed_stream(case, monkeypatch, capsys):

@@ -56,6 +56,13 @@ def test_case_canvas_drag_reload_and_overlap_panel(tmp_path):
                                   "chrome": "rgb(10, 15, 24)", "card": "rgb(14, 21, 34)",
                                   "accent": "rgb(0, 212, 255)", "legacy": []}
                 assert page.locator("#case-type").inner_text() == "CTI CAMPAIGN"
+                page.locator('input[name="seed"]').fill("invalid")
+                page.get_by_role("button", name="Run pivot").click()
+                run_status = page.locator("#run-status")
+                playwright.expect(run_status).to_have_text(re.compile("Failed.*valid seed"))
+                page.reload()
+                playwright.expect(run_status).to_have_text(re.compile("Failed.*valid seed"))
+                seed.wait_for()
                 assert page.locator('[data-kind="OVERLAP"]').count() == 1
                 assert page.locator("#overlap-count").inner_text() == "1"
                 assert page.locator(".flow-label").all_text_contents() == ["spawns", "yields", "overlaps_with"]

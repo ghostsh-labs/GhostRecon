@@ -47,3 +47,8 @@ func (r Run) Args() ([]string, error) {
 	}
 	return args, nil
 }
+
+// Message carries a diagnostic safe to display in the dashboard.
+type Message string
+
+func (m Message) Error() string { return string(m) }

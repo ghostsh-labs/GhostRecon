@@ -58,6 +58,11 @@ func TestInvestigationGate(t *testing.T) {
 		{"http://" + host, host, "{\"source\":\"ct\",\"kind\":\"domain\",\"seed\":\"example.test\",\"method\":\"POST\"}", 400},
 		{"http://" + host, host, "{\"source\":\"ct\",\"kind\":\"domain\",\"seed\":\"example.test\",\"rate\":500}", 400},
 		{"http://" + host, host, "{\"source\":\"ct\",\"kind\":\"domain\",\"seed\":\"example.test\"}", 200},
+		// The localhost alias works on the same port, but only as a matching same-origin pair.
+		{"http://localhost:8787", "localhost:8787", "{\"source\":\"ct\",\"kind\":\"domain\",\"seed\":\"example.test\"}", 200},
+		{"http://" + host, "localhost:8787", "{\"source\":\"ct\",\"kind\":\"domain\",\"seed\":\"example.test\"}", 403},
+		{"http://localhost:9999", "localhost:9999", "{\"source\":\"ct\",\"kind\":\"domain\",\"seed\":\"example.test\"}", 403},
+		{"http://localhost.attacker.test:8787", "localhost.attacker.test:8787", "{\"source\":\"ct\",\"kind\":\"domain\",\"seed\":\"example.test\"}", 403},
 	} {
 		request := httptest.NewRequest(http.MethodPost, "http://"+item.requestHost+"/api/run", strings.NewReader(item.body))
 		request.Header.Set("Origin", item.origin)
@@ -68,7 +73,7 @@ func TestInvestigationGate(t *testing.T) {
 			t.Errorf("got %d, want %d for %s", response.Code, item.code, item.body)
 		}
 	}
-	if len(backend.requests) != 1 || backend.requests[0].Source != "ct" {
+	if len(backend.requests) != 2 || backend.requests[0].Source != "ct" {
 		t.Fatalf("unexpected requests reached the backend: %+v", backend.requests)
 	}
 }

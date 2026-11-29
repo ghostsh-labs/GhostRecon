@@ -25,9 +25,11 @@ def provider(network, target):
     if network.mode != "passive":
         raise ValueError("Tenant metadata requires passive mode")
     host_ip = network.provider_address(HOST, target)
-    exchange = network.request(HOST, host_ip, "GET", f"/{target}/.well-known/openid-configuration")
+    exchange = network.fetch(HOST, host_ip, "GET", f"/{target}/.well-known/openid-configuration")
+    if exchange[0] in (400, 404):
+        raise ValueError(f"No Microsoft Entra tenant is registered for {target}")
     if exchange[0] != 200:
-        raise ValueError("Tenant metadata unavailable")
+        raise ValueError(f"Microsoft tenant metadata unavailable (HTTP {exchange[0]})")
     data = json.loads(exchange[2])
     issuer = urlsplit(data["issuer"])
     segments = issuer.path.strip("/").split("/")

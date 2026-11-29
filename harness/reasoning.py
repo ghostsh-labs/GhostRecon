@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 
 from . import planner_context
-from .secrets import digest
+from .secrets import digest, scrub
 from .state import encoded
 
 PRESETS = {
@@ -28,6 +28,7 @@ RELATIONSHIPS = {"shared_infrastructure", "possible_ownership", "possible_alias"
 START = "<<<GHOSTRECON_STATE_PATCH>>>"
 END = "<<<END>>>"
 TURN_BYTES = 24 * 1024
+TURN_SECONDS = 180
 
 
 def context(db, root, mode, passive, active, preset=None, focus=None):
@@ -65,9 +66,13 @@ def invoke(engine, snapshot):
         raise ValueError("Reasoning context exceeds the turn limit")
     with tempfile.TemporaryDirectory(prefix="ghostrecon-turn-") as cwd:
         result = subprocess.run([executable, *options], cwd=cwd, input=payload, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, timeout=45, check=False)
-    if result.returncode or len(result.stdout) > 64 * 1024:
-        raise ValueError("Reasoning engine failed or exceeded the response limit")
+                                stderr=subprocess.PIPE, timeout=TURN_SECONDS, check=False)
+    if result.returncode:
+        lines = result.stderr[-2048:].decode("utf-8", errors="replace").strip().splitlines()
+        detail = scrub(lines[-1])[:200] if lines else "no diagnostic output"
+        raise ValueError(f"Reasoning engine {engine} exited with status {result.returncode}: {detail}")
+    if len(result.stdout) > 64 * 1024:
+        raise ValueError("Reasoning engine exceeded the 64 KiB response limit")
     return result.stdout.decode("utf-8")
 
 
