@@ -36,6 +36,9 @@ class SweepTool:
             return ["scan-github", "--org", target, "--max-repos", "20"]
         if name == "probe":
             return ["probe", "--mode", "active", "--target", target]
+        if name == "dnsx":
+            # GhostRecon's resolver uses DNS-over-HTTPS, which works where VPNs block outside DNS servers.
+            return ["collect", "--tool", "dnsx", "--target", target, "--builtin"]
         if name == "trufflehog":
             return ["collect", "--tool", "trufflehog", "--target", root_domain, "--repo", target]
         mode = ["--mode", "active"] if self.tier == "active" else []

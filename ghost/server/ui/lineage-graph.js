@@ -3,6 +3,9 @@ const NS = "http://www.w3.org/2000/svg";
 const WIDTH = 224;
 const HEIGHT = 120;
 const GRID_SIZE = 22;
+const COLUMN = 314; // horizontal step between tree depths
+const ROW = 148; // vertical step between leaves
+const FOLD_ABOVE = 40; // larger graphs open with quiet host branches folded
 
 export function node(tag, text) {
   const element = document.createElement(tag);
@@ -19,10 +22,10 @@ function svg(tag, attrs = {}) {
 function graphData(state, overlaps, caseName) {
   const cards = new Map();
   const links = [];
-  const lanes = [0, 0, 0, 0];
+  // Positions come from the tree layout in renderGraph; a saved (dragged) position pins a box.
   function add(id, kind, title, meta, detail, lane, digest) {
-    const position = {x: GRID_SIZE + 314 * lane, y: GRID_SIZE + 148 * lanes[lane]++};
-    cards.set(id, {id, kind, title, meta, detail, digest, auto: position, ...position, ...state.layout?.[id]});
+    const saved = state.layout?.[id];
+    cards.set(id, {id, kind, title, meta, detail, digest, x: GRID_SIZE, y: GRID_SIZE, pinned: Boolean(saved), ...saved});
   }
   const planner = state.planner;
   for (const [id, item] of Object.entries(planner.seeds)) add(id, "SEED", item.value, item.kind, item, 0);
@@ -207,9 +210,14 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
   function select(id, reveal = false) {
     const item = cards.get(id);
     if (!item) return;
-    for (const parent of collapsed) {
-      if (descendants(parent).has(id)) collapsed.delete(parent);
+    let expanded = false;
+    for (const parent of [...collapsed]) {
+      if (descendants(parent).has(id)) {
+        collapsed.delete(parent);
+        expanded = true;
+      }
     }
+    if (expanded) relayout();
     visibility();
     if (selected) selected.element.dataset.selected = "false";
     selected?.button.setAttribute("aria-pressed", "false");
@@ -326,6 +334,12 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
       item.toggle.onclick = () => {
         if (collapsed.has(item.id)) collapsed.delete(item.id);
         else collapsed.add(item.id);
+        // Re-flow around the toggled box so it stays put on screen.
+        const anchor = {x: item.x, y: item.y};
+        relayout();
+        view.x += (anchor.x - item.x) * view.zoom;
+        view.y += (anchor.y - item.y) * view.zoom;
+        drawTransform();
         visibility();
       };
       const leafCount = [...descendants(item.id)].filter(id => !children.has(id)).length;
@@ -400,7 +414,10 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
     if (moved) {
       if (!completed) Object.assign(card, {x: left, y: top});
       place(card);
-      if (completed) save({positions: {[card.id]: {x: card.x, y: card.y}}, reset: false});
+      if (completed) {
+        card.pinned = true;
+        save({positions: {[card.id]: {x: card.x, y: card.y}}, reset: false});
+      }
     } else if (completed) select(card.id);
   }
   container.onpointerup = finish;
@@ -445,13 +462,88 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
   };
   controls.fit.onclick = fit;
   controls.reset.onclick = () => {
-    for (const item of cards.values()) {
-      Object.assign(item, item.auto);
-      place(item);
-    }
+    for (const item of cards.values()) item.pinned = false;
+    relayout();
     fit();
     save({positions: {}, reset: true});
   };
+  // Tree layout: each root's branch occupies its own rows (seed -> pivot -> evidence -> exposure), and the
+  // branches wrap into columns so the canvas stays close to the screen's shape instead of one tall strip.
+  function layout() {
+    const positions = new Map();
+    const placed = new Set();
+    const parents = new Set([...children.values()].flat());
+    const size = id => descendants(id).size;
+    const roots = [...cards.keys()].filter(id => !parents.has(id))
+      .sort((a, b) => (cards.get(b).kind === "SEED") - (cards.get(a).kind === "SEED") || size(b) - size(a));
+    const blocks = [];
+    let deepest = 0;
+    for (const root of roots) {
+      const local = [];
+      let rows = 0;
+      let depthMax = 0;
+      const visit = (id, depth) => {
+        if (placed.has(id)) return;
+        placed.add(id);
+        deepest = Math.max(deepest, depth);
+        depthMax = Math.max(depthMax, depth);
+        const next = collapsed.has(id) ? [] : (children.get(id) || []).filter(child => !placed.has(child));
+        local.push([id, depth, rows]);
+        if (!next.length) rows += 1;
+        for (const child of next) visit(child, depth + 1);
+      };
+      visit(root, 0);
+      blocks.push({local, rows, depth: depthMax});
+    }
+    const width = (deepest + 1) * COLUMN + 120;
+    const total = blocks.reduce((sum, block) => sum + block.rows + 1, 0);
+    const columns = clamp(Math.round(Math.sqrt(total * ROW * 1.6 / width)), 1, 8);
+    const target = total / columns;
+    // Assign branches to columns, then size each column to its deepest branch.
+    const assigned = [[]];
+    let cursor = 0;
+    for (const block of blocks) {
+      if (cursor > 0 && cursor + block.rows > target * 1.15 && assigned.length < columns) {
+        assigned.push([]);
+        cursor = 0;
+      }
+      assigned.at(-1).push(block);
+      cursor += block.rows + 1;
+    }
+    let left = GRID_SIZE;
+    for (const group of assigned) {
+      let top = 0;
+      for (const block of group) {
+        for (const [id, depth, row] of block.local) {
+          positions.set(id, {x: left + depth * COLUMN, y: GRID_SIZE + (top + row) * ROW});
+        }
+        top += block.rows + 1;
+      }
+      left += (Math.max(...group.map(block => block.depth)) + 1) * COLUMN + 120;
+    }
+    // Folded descendants wait at their ancestor's position until the branch opens.
+    for (const id of collapsed) {
+      for (const child of descendants(id)) if (!positions.has(child)) positions.set(child, positions.get(id));
+    }
+    return positions;
+  }
+  function relayout() {
+    const positions = layout();
+    for (const item of cards.values()) {
+      const position = positions.get(item.id);
+      if (position && !item.pinned) Object.assign(item, position);
+      place(item);
+    }
+  }
+  if (cards.size > FOLD_ABOVE) {
+    const seeds = [...cards.values()].filter(item => item.kind === "SEED" && children.has(item.id));
+    const biggest = seeds.reduce((best, item) => !best || descendants(item.id).size > descendants(best.id).size ? item : best, null);
+    for (const seed of seeds) {
+      const findings = [...descendants(seed.id)].some(id => ["EXPOSURE", "OVERLAP"].includes(cards.get(id).kind));
+      if (seed !== biggest && !findings) collapsed.add(seed.id);
+    }
+  }
+  relayout();
   visibility();
   if (cards.size) fit();
   else drawTransform();

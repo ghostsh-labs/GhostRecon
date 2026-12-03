@@ -53,8 +53,13 @@ ROOT_ONLY = {"ct", "subfinder", "amass", "harvester", "gau", "dnstwist", "cloud_
 TRANSIENT = re.compile(r"HTTP 429|rate limited|HTTP 5\d\d|provider unavailable|timed out|timeout|Connection failed|"
                        r"did not finish within|DNS lookup for the provider failed|Malformed HTTP response", re.I)
 # Failures that mean the tool cannot work on this machine at all.
+# Answers about one target (it does not resolve, has no tenant...). Final for that pair, never a sign the tool is broken.
+NO_ANSWER = re.compile(r"No DNS address|returned no result|failed to resolve|NXDOMAIN|no announced prefix|"
+                       r"No Microsoft Entra tenant|no DNS records", re.I)
 ENVIRONMENT = re.compile(r"sudo: a password is required|is not installed|not on PATH|command not found|"
                          r"Permission denied|password is required", re.I)
+# Shared CDN edges: scanning these addresses probes the CDN, not the organization's own servers.
+CDN_ASNS = {"AS13335", "AS209242", "AS54113", "AS20940", "AS16625", "AS60068", "AS13414"}
 SOURCE_TOOL = {"ct": "ct", "archive": "archive", "tenant": "tenant", "pdns": "pdns", "ioc-enrich": "ioc",
                "github-inventory": "scan-github", "probe": "probe"}
 
@@ -78,11 +83,14 @@ RECON_PLANNER_SYSTEM = (
     "4. No duplicates: never repeat a tool+target listed in ALREADY RUN.\n"
     "5. Breadth first: enumerate the footprint (subdomain sources on the root domain, then resolve and "
     "fingerprint what they return, then enrich the addresses) before going deep on one asset. Read RECENT "
-    "DISCOVERIES to choose the next step and stay within BUDGET.\n"
+    "DISCOVERIES to choose the next step and stay within BUDGET. Resolve hosts with dnsx before fingerprinting "
+    "them; a host that does not resolve cannot be probed.\n"
     "6. Reconnaissance only: no logins, state changes, fuzzing, brute force, exploitation or credential "
     "validation.\n"
     "7. Tools marked root_only (subdomain sources such as ct, subfinder, amass, harvester, gau) already cover every "
     "subdomain when run on the root domain; never run them on a subdomain.\n"
+    "9. Addresses in CDN_EDGE_IPS belong to a shared CDN, not the organization: never port-scan them; fingerprint "
+    "the hostnames instead.\n"
     "8. Read FAILED: never re-propose a failed tool+target unless it is marked retry_allowed, and never propose a "
     "tool listed under UNAVAILABLE_TOOLS.\n"
     "Output ONLY a JSON array of at most MAX_INTENTS objects, each "
@@ -244,6 +252,20 @@ def collect_assets(db, root_domain):
             for kind, values in found.items()}
 
 
+def cdn_addresses(db):
+    """IPs that InternetDB tags as CDN or that RIPEstat routes through a known CDN network."""
+    found = set()
+    for artifact in db.planner["artifacts"].values():
+        facts = artifact.get("facts")
+        if artifact.get("confidence") != "confirmed" or not isinstance(facts, dict) or not facts.get("ip"):
+            continue
+        tags = facts.get("tags") or []
+        asns = set(facts.get("asns") or []) | ({facts["asn"]} if facts.get("asn") else set())
+        if "cdn" in tags or asns & CDN_ASNS:
+            found.add(facts["ip"])
+    return found
+
+
 def pivot_pairs(db):
     """(tool, target) pairs already collected outside the sweep store, from recorded pivots."""
     pairs = set()
@@ -300,6 +322,8 @@ class Sweep:
         self.usable, self.missing = sweep_tools.available(cfg.mode)
         self.failed_targets = {}  # (tool, message) -> targets it failed on this sweep
         self.transient_streak = {}  # tool -> consecutive rate-limit/connection failures
+        self.round_fresh = 0  # evidence records produced by first-time (tool, target) dispatches this round
+        self.cdn = set()
         self.scope_empty = cfg.mode == "active" and not cfg.scope.allow
         if self.scope_empty:
             for name in [name for name, tool in self.usable.items() if tool.tier == "active"]:
@@ -339,6 +363,7 @@ class Sweep:
 
     def situation(self, db, done, previous_assets, failed=()):
         failed = list(failed)
+        self.cdn = cdn_addresses(db)
         assets = collect_assets(db, self.root_domain)
         if self.cfg.seed_value not in assets[self.cfg.seed_kind]:
             assets[self.cfg.seed_kind].append(self.cfg.seed_value)
@@ -358,6 +383,7 @@ class Sweep:
                       for tool in self.usable.values()],
             "unavailable_tools": self.missing,
             "failed": failed[-40:],
+            "cdn_edge_ips": sorted(self.cdn)[:40],
             "assets": {kind: values[:ASSET_SAMPLE] for kind, values in assets.items()},
             "asset_counts": {kind: len(values) for kind, values in assets.items()},
             "recent_discoveries": recent,
@@ -406,6 +432,8 @@ class Sweep:
         if self.root_domain and name in ROOT_ONLY and target != self.root_domain:
             raise Rejected(f"{name} already covers subdomains from the root domain; run it on {self.root_domain}, "
                            f"not {target}")
+        if name == "nmap" and target in self.cdn:
+            raise Rejected(f"{target} is a shared CDN edge address; nmap would scan the CDN, not the organization")
         if (name, target) in done or (name, target) in chosen:
             raise Rejected(f"{name} on {target} already ran or failed")
         return name, target, scrub(str(item.get("reason", "")))[:300]
@@ -457,10 +485,11 @@ class Sweep:
             self.note("worker", "error", f"{name} {target}: {message}", tool=name, target=target, error=True)
             self.disable_if_broken(name, target, message)
             return
-        with self.counters.lock:
-            self.transient_streak[name] = 0
         ids = result_artifacts(result)
         fresh = [uid for uid in ids if uid not in before]
+        with self.counters.lock:
+            self.transient_streak[name] = 0
+            self.round_fresh += len(fresh)
         self.store.finish_tool(tool_run, "completed", len(fresh), message=str(result.get("note") or result.get("message") or ""))
         summary = f"{name} {target}: {len(fresh)} new artifact(s), {len(ids)} recorded"
         if result.get("note") or result.get("message"):
@@ -480,9 +509,12 @@ class Sweep:
                 self.missing[name] = f"provider kept failing ({CIRCUIT_BREAKER} in a row): {message[:120]}"
                 reason = self.missing[name]
             else:
-                targets = self.failed_targets.setdefault((name, message), set())
+                if NO_ANSWER.search(message) and not ENVIRONMENT.search(message):
+                    return
+                # Group by the message with the target masked, so per-host wording still counts as "the same".
+                targets = self.failed_targets.setdefault((name, message.replace(target, "<target>")), set())
                 targets.add(target)
-                broken = ENVIRONMENT.search(message) or len(targets) >= 2
+                broken = ENVIRONMENT.search(message) or len(targets) >= 3
                 if not broken or name in self.missing:
                     return
                 self.usable.pop(name, None)
@@ -639,6 +671,7 @@ class Sweep:
             blocked, failed = self.failure_state()
             done = self.store.completed_pairs() | pivot_pairs(db) | blocked
             intents, previous_assets = self.plan(db, done, previous_assets, failed)
+            self.round_fresh = 0
             if not intents:
                 return "completed", f"Recon frontier exhausted after {self.round} round(s): no new valid step."
             with ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="ghostrecon-worker") as pool:
@@ -660,10 +693,11 @@ class Sweep:
             self.store.heartbeat(self.run_id, **self.counters.values())
             self.note("system", "text", f"Round {self.round}: {new_assets} new asset(s), {len(new_ids)} new evidence "
                       f"record(s), {new_findings} new exposure(s)")
-            # Progress means new assets or exposures; a re-run that only re-records known hosts does not count.
-            stall = 0 if new_assets or new_findings else stall + 1
+            # Progress: new assets, new exposures, or new evidence from a tool covering a target for the first time
+            # (every dispatched pair is new, so fingerprinting known hosts counts; re-recording old output cannot).
+            stall = 0 if new_assets or new_findings or self.round_fresh else stall + 1
             if stall >= STALL_ROUNDS:
-                return "completed", f"No new assets or exposures in {STALL_ROUNDS} consecutive rounds."
+                return "completed", f"No new assets, evidence or exposures in {STALL_ROUNDS} consecutive rounds."
 
 
 def asset_keys(assets):

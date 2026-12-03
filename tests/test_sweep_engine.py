@@ -237,7 +237,7 @@ def test_stall_guard_stops_after_five_rounds_without_new_evidence(case):
     result = sweep_engine.run_sweep(config(case, max_rounds=10), execute=nothing_new,
                                     describe=ghostrecon.describe_error, invoke=planner)
     assert result["rounds"] == sweep_engine.STALL_ROUNDS
-    assert "No new assets or exposures in 5 consecutive rounds" in result["stop_reason"]
+    assert "No new assets, evidence or exposures in 5 consecutive rounds" in result["stop_reason"]
 
 
 def test_three_workers_run_in_parallel_without_losing_evidence(case):
@@ -457,19 +457,19 @@ def test_environment_failure_disables_the_tool_for_the_sweep(case, monkeypatch):
     assert any(row["summary"].startswith("Disabled amass") for row in activity(case))
 
 
-def test_stall_guard_ignores_rerecorded_evidence_without_new_assets(case):
+def test_fingerprinting_known_hosts_counts_as_progress(case):
+    """Active fingerprinting adds evidence about hosts already known; that must not trip the stall guard."""
     record(case, "ct", "example.test", [f"h{i}.example.test" for i in range(20)])
     counter = []
 
     def same_hosts():
-        counter.append(1)  # A fresh evidence record each time, but only hosts that are already known.
+        counter.append(1)  # Fresh evidence from a first-time (tool, target) pair, but no new hosts.
         return [["2024010100000" + str(len(counter) % 10), "h0.example.test"]]
 
     tools = Tools(case)
     tools.produces = type("Any", (dict,), {"get": lambda self, key, default=None: same_hosts})()
-    result = sweep(case, Chaser([]), tools, max_rounds=20)
-    assert result["new_artifacts"] >= 5 and result["rounds"] == sweep_engine.STALL_ROUNDS
-    assert "No new assets or exposures" in result["stop_reason"]
+    result = sweep(case, Chaser([]), tools, max_rounds=7)
+    assert result["rounds"] == 7 and "Round limit reached" in result["stop_reason"]
 
 
 def test_circuit_breaker_disables_a_provider_that_keeps_refusing(case):
@@ -496,3 +496,35 @@ def test_active_mode_with_empty_scope_turns_active_tools_off_and_says_so(case):
     assert not {"httpx", "probe", "nmap"} & {tool["name"] for tool in payload["tools"]}
     assert "authorizes no targets" in payload["unavailable_tools"]["probe"]
     assert any("scope authorizes no targets" in row["summary"] for row in activity(case) if row["kind"] == "warning")
+
+
+def test_hosts_that_do_not_resolve_never_disable_a_tool(case):
+    hosts = [f"old{i}.example.test" for i in range(4)]
+    record(case, "ct", "example.test", hosts)
+    tools = Tools(case, {("tenant", name): ValueError("No DNS address was returned") for name in hosts})
+    planner = Planner([[{"tool": "tenant", "target": name} for name in hosts], []])
+    sweep(case, planner, tools)
+    assert len(tools.calls) == 4
+    assert not any(row["summary"].startswith("Disabled") for row in activity(case))
+
+
+def test_dnsx_sweeps_use_the_https_resolver_and_cli_uses_system_resolvers(tmp_path):
+    assert sweep_tools.TOOLS["dnsx"].command("www.example.test", "example.test")[-1] == "--builtin"
+    conf = tmp_path / "resolv.conf"
+    conf.write_text("search localdomain\nnameserver 10.64.0.1\nnameserver bogus\n")
+    assert kali_runner.system_resolvers(conf) == ["10.64.0.1"]
+
+
+def test_nmap_is_refused_on_cdn_edge_addresses(case, monkeypatch):
+    monkeypatch.setattr(kali_runner, "locate", lambda name: f"/usr/bin/{name}" if name == "nmap" else None)
+    write_scope(case, ["example.test", "*.example.test", "172.66.154.177", "8.8.4.4"])
+    record(case, "ioc-enrich", "172.66.154.177", {"ip": "172.66.154.177", "indexed": True, "tags": ["cdn"],
+                                                  "ports": [443], "hostnames": []}, kind="ip")
+    record(case, "ioc-enrich", "8.8.4.4", {"ip": "8.8.4.4", "indexed": True, "tags": [], "ports": [22],
+                                                "hostnames": []}, kind="ip")
+    tools = Tools(case)
+    planner = Planner([[{"tool": "nmap", "target": "172.66.154.177"}, {"tool": "nmap", "target": "8.8.4.4"}], []])
+    sweep(case, planner, tools, mode="active", scope=Scope(case / "scope.json"))
+    assert tools.calls == [("nmap", "8.8.4.4")]
+    assert planner.planner_payloads()[0]["cdn_edge_ips"] == ["172.66.154.177"]
+    assert any("shared CDN edge address" in row["summary"] for row in activity(case))

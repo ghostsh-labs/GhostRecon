@@ -137,8 +137,9 @@ def command(name, target, work, *, ports=None, sources=None, keyword=None, repo=
     if name == "trufflehog":
         return [*repository_source(repo), "--json", "--no-verification", "--no-update"], None
     if name == "dnsx":
-        return ["-silent", "-json", "-a", "-aaaa", "-cname", "-resp", "-rl", "10", "-disable-update-check"], \
-            (target + "\n").encode()
+        resolvers = system_resolvers()
+        return ["-silent", "-json", "-a", "-aaaa", "-cname", "-resp", "-rl", "10", "-disable-update-check",
+                *(["-r", ",".join(resolvers)] if resolvers else [])], (target + "\n").encode()
     if name == "httpx":
         authority = f"[{target}]" if ":" in target else target
         # No redirect following: the evidence must describe the approved host's HTTPS root. -rl 2 matches GHOST.
@@ -150,6 +151,24 @@ def command(name, target, work, *, ports=None, sources=None, keyword=None, repo=
         # TCP connect scan (no raw packets, no root) with service detection at a polite timing template.
         return [*family, "-Pn", "-sT", "-sV", "-T3", "--host-timeout", "18m", *selection, "-oX", "-", target], None
     raise ValueError(f"GhostRecon cannot run {name}")
+
+
+def system_resolvers(path="/etc/resolv.conf"):
+    """The machine's own resolvers. dnsx defaults to public servers, which VPN kill switches such as
+    Mullvad's block; the system resolver is the path the VPN allows."""
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    found = []
+    for line in lines:
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "nameserver":
+            try:
+                found.append(str(ip(parts[1])))
+            except ValueError:
+                continue
+    return found[:3]
 
 
 def last_line(data):
