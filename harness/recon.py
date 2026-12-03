@@ -323,7 +323,8 @@ def json_response(exchange, host=""):
 def observation(platform, exchange, facts):
     status, headers, body = exchange
     evidence = json.dumps([status, headers], ensure_ascii=True).encode("ascii") + b"\n" + body
-    secrets = list(detect(body.decode("utf-8", errors="replace")))
+    text = body.decode("utf-8", errors="replace")
+    secrets = list(detect(text))
     for key, value in headers:
         if key.lower() == "set-cookie":
             cookie = value.partition(";")[0].partition("=")[2]
@@ -333,7 +334,7 @@ def observation(platform, exchange, facts):
             secrets.extend(detect(f"{key}: {value}"))
     rows = [(kind, value, {}) for kind, value in secrets]
     return clean_facts(facts, [value for _, value in secrets]), digest(evidence), list(
-        project_credentials(rows, scrub(platform, [value for _, value in secrets]), platform)), platform
+        project_credentials(rows, scrub(platform, [value for _, value in secrets]), platform, context=text)), platform
 
 
 def clean_facts(facts, known=()):

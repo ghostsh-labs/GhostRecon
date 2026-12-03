@@ -228,13 +228,33 @@ def pivot(db, kind, value, source, mode):
     return db.record("pivots", {"seed": key, "source": source, "mode": mode, "intent": QUESTIONS[source]})
 
 
+def tracked_secrets(db):
+    """(secret_type, secret_value_hash) -> credential artifact id, for secrets already in this case."""
+    return {(row.get("secret_type"), row["secret_value_hash"]): uid
+            for uid, row in db.planner["artifacts"].items()
+            if row.get("secret_value_hash") and row.get("confidence") == "confirmed"}
+
+
 def observe(db, edge, platform, facts, sha256, rows=()):
     artifact = db.record("artifacts", {"pivot": edge, "source_platform": platform, "confidence": "confirmed",
                                        "sha256_of_evidence": sha256, "facts": facts})
     findings = []
+    known = tracked_secrets(db) if rows else {}
     for row in rows:
+        key = (row.get("secret_type"), row.get("secret_value_hash"))
+        if key[1] and key in known:
+            # The same secret seen again (another page, path or run): count it, don't open a duplicate finding.
+            existing = db.planner["artifacts"][known[key]]
+            existing["occurrences"] = existing.get("occurrences", 1) + 1
+            refs = existing.setdefault("seen_in_evidence", [])
+            if sha256 not in refs and len(refs) < 50:
+                refs.append(sha256)
+            db.changed = True
+            continue
         credential = db.record("artifacts", {"pivot": edge, "confidence": "confirmed",
                                               "sha256_of_evidence": sha256, **row})
+        if key[1]:
+            known[key] = credential
         findings.append(db.finding(credential, "leaked_credential"))
     return {"artifact": artifact, "findings": list(dict.fromkeys(findings))}
 
@@ -278,7 +298,7 @@ def ingest(args, db, value):
         known = [secret for _, secret, _ in leaks]
         metadata = {"File": args.file_path, "Commit": args.commit_sha,
                     "Author": args.author_handle, "Date": args.commit_date}
-        rows = project_credentials(leaks, args.platform, args.locator, metadata)
+        rows = project_credentials(leaks, args.platform, args.locator, metadata, context=text)
         edge = pivot(db, args.kind, scrub(value, known), "secrets", "passive")
         return observe(db, edge, args.platform, {"source_record_count": len(leaks)}, digest(raw), rows)
 
