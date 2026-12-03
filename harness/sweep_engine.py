@@ -46,6 +46,14 @@ LOCK_FILE = "sweep.lock"
 HEARTBEAT_SECONDS = 5
 GITHUB_ORG = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
 GITHUB_REPO = re.compile(r"https://github\.com/([A-Za-z0-9-]{1,39})/([A-Za-z0-9_.-]{1,100})")
+# Subdomain sources: one run on the root domain already covers every subdomain beneath it.
+ROOT_ONLY = {"ct", "subfinder", "amass", "harvester", "gau", "dnstwist", "cloud_enum"}
+# Failures that may clear on a retry; a pair gets one retry per sweep.
+TRANSIENT = re.compile(r"HTTP 429|rate limited|HTTP 5\d\d|provider unavailable|timed out|timeout|Connection failed|"
+                       r"did not finish within|DNS lookup for the provider failed|Malformed HTTP response", re.I)
+# Failures that mean the tool cannot work on this machine at all.
+ENVIRONMENT = re.compile(r"sudo: a password is required|is not installed|not on PATH|command not found|"
+                         r"Permission denied|password is required", re.I)
 SOURCE_TOOL = {"ct": "ct", "archive": "archive", "tenant": "tenant", "pdns": "pdns", "ioc-enrich": "ioc",
                "github-inventory": "scan-github", "probe": "probe"}
 
@@ -72,6 +80,10 @@ RECON_PLANNER_SYSTEM = (
     "DISCOVERIES to choose the next step and stay within BUDGET.\n"
     "6. Reconnaissance only: no logins, state changes, fuzzing, brute force, exploitation or credential "
     "validation.\n"
+    "7. Tools marked root_only (subdomain sources such as ct, subfinder, amass, harvester, gau) already cover every "
+    "subdomain when run on the root domain; never run them on a subdomain.\n"
+    "8. Read FAILED: never re-propose a failed tool+target unless it is marked retry_allowed, and never propose a "
+    "tool listed under UNAVAILABLE_TOOLS.\n"
     "Output ONLY a JSON array of at most MAX_INTENTS objects, each "
     '{"tool":"<name from TOOLS>","target":"<asset>","reason":"<what this should reveal and why now>"}. '
     "Output [] only when no new useful recon step remains."
@@ -285,6 +297,7 @@ class Sweep:
         self.round = 0
         self.root_domain = cfg.seed_value if cfg.seed_kind == "domain" else None
         self.usable, self.missing = sweep_tools.available(cfg.mode)
+        self.failed_targets = {}  # (tool, message) -> targets it failed on this sweep
 
     # Recording -------------------------------------------------------------------------
 
@@ -317,7 +330,8 @@ class Sweep:
 
     # Planner ---------------------------------------------------------------------------
 
-    def situation(self, db, done, previous_assets):
+    def situation(self, db, done, previous_assets, failed=()):
+        failed = list(failed)
         assets = collect_assets(db, self.root_domain)
         if self.cfg.seed_value not in assets[self.cfg.seed_kind]:
             assets[self.cfg.seed_kind].append(self.cfg.seed_value)
@@ -332,9 +346,11 @@ class Sweep:
             "mode": self.cfg.mode,
             "authorized_scope": {"allow": [rule.value for rule in self.cfg.scope.allow],
                                  "excluded": [rule.value for rule in self.cfg.scope.exclude]},
-            "tools": [{"name": tool.name, "tier": tool.tier, "targets": list(tool.kinds), "does": tool.summary}
+            "tools": [{"name": tool.name, "tier": tool.tier, "targets": list(tool.kinds), "does": tool.summary,
+                       **({"root_only": True} if self.root_domain and tool.name in ROOT_ONLY else {})}
                       for tool in self.usable.values()],
             "unavailable_tools": self.missing,
+            "failed": failed[-40:],
             "assets": {kind: values[:ASSET_SAMPLE] for kind, values in assets.items()},
             "asset_counts": {kind: len(values) for kind, values in assets.items()},
             "recent_discoveries": recent,
@@ -344,7 +360,7 @@ class Sweep:
             "max_intents": MAX_INTENTS,
         }
         # Stay inside the engine's request ceiling by thinning the longest lists.
-        for key in ("already_run", "assets", "recent_discoveries"):
+        for key in ("already_run", "failed", "assets", "recent_discoveries"):
             while len(json.dumps(payload, ensure_ascii=True)) > reasoning.TURN_BYTES - 512:
                 if key == "assets":
                     biggest = max(payload["assets"], key=lambda kind: len(payload["assets"][kind]))
@@ -380,12 +396,15 @@ class Sweep:
             raise Rejected(f"{target} is excluded by the case scope")
         if tool.tier == "active" and not self.cfg.scope.includes(target):
             raise Rejected(f"{name} on {target} needs scope approval: ghostrecon.py scope add {target}", blocked=True)
+        if self.root_domain and name in ROOT_ONLY and target != self.root_domain:
+            raise Rejected(f"{name} already covers subdomains from the root domain; run it on {self.root_domain}, "
+                           f"not {target}")
         if (name, target) in done or (name, target) in chosen:
-            raise Rejected(f"{name} on {target} already ran")
+            raise Rejected(f"{name} on {target} already ran or failed")
         return name, target, scrub(str(item.get("reason", "")))[:300]
 
-    def plan(self, db, done, previous_assets):
-        payload, assets = self.situation(db, done, previous_assets)
+    def plan(self, db, done, previous_assets, failed=()):
+        payload, assets = self.situation(db, done, previous_assets, failed)
         self.note("planner", "round", f"Planning round {self.round}")
         reply, invocation = self.call_engine("planner", payload)
         proposed = extract_json(reply, "[")
@@ -429,6 +448,7 @@ class Sweep:
             message = self.describe(caught) if isinstance(caught, Exception) else "invalid tool invocation"
             self.store.finish_tool(tool_run, "failed", message=message)
             self.note("worker", "error", f"{name} {target}: {message}", tool=name, target=target, error=True)
+            self.disable_if_broken(name, target, message)
             return
         ids = result_artifacts(result)
         fresh = [uid for uid in ids if uid not in before]
@@ -437,6 +457,45 @@ class Sweep:
         if result.get("note") or result.get("message"):
             summary += f" ({result.get('note') or result.get('message')})"
         self.note("worker", "evidence", summary, tool=name, target=target, artifacts=ids)
+
+    def disable_if_broken(self, name, target, message):
+        """Take a tool out of this sweep when it cannot work here: an environment error, or the same
+        non-transient error on two different targets."""
+        if TRANSIENT.search(message):
+            return
+        with self.counters.lock:
+            targets = self.failed_targets.setdefault((name, message), set())
+            targets.add(target)
+            broken = ENVIRONMENT.search(message) or len(targets) >= 2
+            if not broken or name in self.missing:
+                return
+            self.usable.pop(name, None)
+            self.missing[name] = f"failed this sweep: {message[:160]}"
+        self.note("system", "warning", f"Disabled {name} for the rest of this sweep: {message[:200]}", tool=name)
+
+    def failure_state(self):
+        """Pairs the planner may not propose again, and the failure list it is shown.
+
+        A failure that is a final answer (no tenant, no prefix, invalid target) blocks the pair in every later
+        sweep. A transient one (rate limit, timeout) gets one retry per sweep."""
+        blocked, shown, transient = set(), {}, {}
+        for row in self.store.failures():
+            pair = (row["tool"], row["target"])
+            temporary = bool(TRANSIENT.search(row["message"]))
+            if temporary:
+                if row["run_id"] == self.run_id:
+                    transient[pair] = transient.get(pair, 0) + 1
+            else:
+                blocked.add(pair)
+            shown[pair] = {"tool": pair[0], "target": pair[1], "reason": row["message"][:160]}
+        for pair, count in transient.items():
+            if count >= 2:
+                blocked.add(pair)
+        failed = []
+        for pair, entry in shown.items():
+            entry["retry_allowed"] = pair not in blocked and transient.get(pair, 0) < 2
+            failed.append(entry)
+        return blocked, failed
 
     # Analyzer --------------------------------------------------------------------------
 
@@ -556,8 +615,10 @@ class Sweep:
             db = self.load()
             before = set(db.planner["artifacts"])
             findings_before = set(db.findings["findings"])
-            done = self.store.completed_pairs() | pivot_pairs(db)
-            intents, previous_assets = self.plan(db, done, previous_assets)
+            assets_before = asset_keys(collect_assets(db, self.root_domain))
+            blocked, failed = self.failure_state()
+            done = self.store.completed_pairs() | pivot_pairs(db) | blocked
+            intents, previous_assets = self.plan(db, done, previous_assets, failed)
             if not intents:
                 return "completed", f"Recon frontier exhausted after {self.round} round(s): no new valid step."
             with ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="ghostrecon-worker") as pool:
@@ -567,6 +628,7 @@ class Sweep:
             new_ids = [uid for uid, artifact in db.planner["artifacts"].items()
                        if uid not in before and artifact.get("confidence") == "confirmed"]
             new_findings = len(set(db.findings["findings"]) - findings_before)
+            new_assets = len(asset_keys(collect_assets(db, self.root_domain)) - assets_before)
             if cfg.analyze and new_ids and not self.stopping():
                 try:
                     new_findings += self.analyze(db, new_ids)
@@ -576,9 +638,16 @@ class Sweep:
                 self.counters.new_artifacts += len(new_ids)
                 self.counters.new_exposures += new_findings
             self.store.heartbeat(self.run_id, **self.counters.values())
-            stall = 0 if new_ids or new_findings else stall + 1
+            self.note("system", "text", f"Round {self.round}: {new_assets} new asset(s), {len(new_ids)} new evidence "
+                      f"record(s), {new_findings} new exposure(s)")
+            # Progress means new assets or exposures; a re-run that only re-records known hosts does not count.
+            stall = 0 if new_assets or new_findings else stall + 1
             if stall >= STALL_ROUNDS:
-                return "completed", f"No new artifacts or exposures in {STALL_ROUNDS} consecutive rounds."
+                return "completed", f"No new assets or exposures in {STALL_ROUNDS} consecutive rounds."
+
+
+def asset_keys(assets):
+    return {(kind, value) for kind, values in assets.items() for value in values}
 
 
 def result_artifacts(result):

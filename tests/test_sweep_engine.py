@@ -193,19 +193,19 @@ def test_cross_run_dedup_uses_sweep_history_and_recorded_pivots(case):
 def growing(case, counter):
     def produce():
         counter.append(1)
-        return [f"n{len(counter)}.example.test"]
+        return [["20240101000000", f"n{len(counter)}.example.test"]]
     return produce
 
 
 class Chaser(Planner):
-    """Always proposes ct on the newest discovered host, so the frontier never empties."""
+    """Always proposes archive on the newest discovered host, so the frontier never empties."""
 
     def __call__(self, engine, payload):
         self.payloads.append(payload)
         assets = payload["assets"]["domain"]
         done = {tuple(pair) for pair in payload["already_run"]}
-        fresh = [name for name in assets if ("ct", name) not in done]
-        return json.dumps([{"tool": "ct", "target": name} for name in fresh[:3]])
+        fresh = [name for name in assets if ("archive", name) not in done]
+        return json.dumps([{"tool": "archive", "target": name} for name in fresh[:3]])
 
 
 def test_round_limit_and_tool_call_limit_stop_the_sweep(case):
@@ -237,7 +237,7 @@ def test_stall_guard_stops_after_five_rounds_without_new_evidence(case):
     result = sweep_engine.run_sweep(config(case, max_rounds=10), execute=nothing_new,
                                     describe=ghostrecon.describe_error, invoke=planner)
     assert result["rounds"] == sweep_engine.STALL_ROUNDS
-    assert "No new artifacts or exposures in 5 consecutive rounds" in result["stop_reason"]
+    assert "No new assets or exposures in 5 consecutive rounds" in result["stop_reason"]
 
 
 def test_three_workers_run_in_parallel_without_losing_evidence(case):
@@ -405,3 +405,69 @@ def test_read_only_commands_do_not_wait_for_the_case_lock(case, capsys):
     finally:
         release.set()
         thread.join()
+
+
+def test_subdomain_sources_only_run_on_the_root_domain(case):
+    record(case, "ct", "example.test", ["www.example.test"])
+    tools = Tools(case)
+    planner = Planner([[{"tool": "ct", "target": "www.example.test"}, {"tool": "tenant", "target": "www.example.test"}],
+                       []])
+    sweep(case, planner, tools)
+    assert tools.calls == [("tenant", "www.example.test")]
+    warnings = " | ".join(row["summary"] for row in activity(case) if row["kind"] == "warning")
+    assert "ct already covers subdomains from the root domain" in warnings
+    ct = [tool for tool in planner.planner_payloads()[0]["tools"] if tool["name"] == "ct"][0]
+    assert ct["root_only"] is True
+
+
+def test_final_failures_are_never_retried_and_the_planner_sees_them(case):
+    tools = Tools(case, {("tenant", "example.test"): ValueError("No Microsoft Entra tenant is registered for x")})
+    planner = Planner([[{"tool": "tenant", "target": "example.test"}],
+                       [{"tool": "tenant", "target": "example.test"}], []])
+    sweep(case, planner, tools)
+    assert tools.calls == [("tenant", "example.test")]
+    failed = planner.planner_payloads()[1]["failed"]
+    assert failed == [{"tool": "tenant", "target": "example.test", "retry_allowed": False,
+                       "reason": "No Microsoft Entra tenant is registered for x"}]
+    second = Planner([[{"tool": "tenant", "target": "example.test"}]])
+    sweep(case, second, tools)  # A later sweep remembers the final answer.
+    assert tools.calls == [("tenant", "example.test")]
+
+
+def test_rate_limited_pairs_get_one_retry_per_sweep(case):
+    from harness.recon import ProviderHTTPError
+    tools = Tools(case, {("archive", "example.test"): ProviderHTTPError(429, "web.archive.org")})
+    planner = Planner([[{"tool": "archive", "target": "example.test"}]] * 4 + [[]])
+    sweep(case, planner, tools)
+    assert tools.calls == [("archive", "example.test")] * 2
+    assert planner.planner_payloads()[1]["failed"][0]["retry_allowed"] is True
+    assert planner.planner_payloads()[2]["failed"][0]["retry_allowed"] is False
+
+
+def test_environment_failure_disables_the_tool_for_the_sweep(case, monkeypatch):
+    monkeypatch.setattr(kali_runner, "locate", lambda name: f"/usr/bin/{name}" if name == "amass" else None)
+    record(case, "ct", "example.test", ["www.example.test"])
+    tools = Tools(case, {("amass", "example.test"): ValueError("amass exited with status 1: sudo: a password is required")})
+    planner = Planner([[{"tool": "amass", "target": "example.test"}, {"tool": "tenant", "target": "example.test"}],
+                       [{"tool": "amass", "target": "example.test"}], []])
+    sweep(case, planner, tools)
+    assert tools.calls.count(("amass", "example.test")) == 1
+    payload = planner.planner_payloads()[1]
+    assert "amass" not in {tool["name"] for tool in payload["tools"]}
+    assert payload["unavailable_tools"]["amass"].startswith("failed this sweep: amass exited with status 1")
+    assert any(row["summary"].startswith("Disabled amass") for row in activity(case))
+
+
+def test_stall_guard_ignores_rerecorded_evidence_without_new_assets(case):
+    record(case, "ct", "example.test", [f"h{i}.example.test" for i in range(20)])
+    counter = []
+
+    def same_hosts():
+        counter.append(1)  # A fresh evidence record each time, but only hosts that are already known.
+        return [["2024010100000" + str(len(counter) % 10), "h0.example.test"]]
+
+    tools = Tools(case)
+    tools.produces = type("Any", (dict,), {"get": lambda self, key, default=None: same_hosts})()
+    result = sweep(case, Chaser([]), tools, max_rounds=20)
+    assert result["new_artifacts"] >= 5 and result["rounds"] == sweep_engine.STALL_ROUNDS
+    assert "No new assets or exposures" in result["stop_reason"]
