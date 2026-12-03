@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 from .collectors import kali_runner
 
-KINDS = ("domain", "ip", "github_org", "repository")
+KINDS = ("domain", "ip", "github_org", "repository", "url")
 # Batch tools check every unchecked host in one dispatch; their target is always the root domain.
 BATCH = {"dnsx_all": "dnsx", "httpx_all": "httpx", "probe_all": "probe"}
 
@@ -48,6 +48,12 @@ class SweepTool:
             return command + (["--mode", "active"] if self.tier == "active" else [])
         if name == "trufflehog":
             return ["collect", "--tool", "trufflehog", "--target", root_domain, "--repo", target]
+        if name == "verify":
+            return ["verify", "--url", target, "--mode", "active"]
+        if name in {"exposures", "origin"}:
+            return [name, "--target", target, "--mode", "active"]
+        if name == "github_pivot":
+            return ["github-pivot", "--org", target, *(["--root", root_domain] if root_domain else [])]
         mode = ["--mode", "active"] if self.tier == "active" else []
         return ["collect", *mode, "--tool", name, "--target", target]
 
@@ -82,6 +88,17 @@ TOOLS = {tool.name: tool for tool in (
               "sitemap, security.txt, favicon."),
     SweepTool("nmap", "active", ("ip",), "TCP connect scan with service detection (nmap -sT -sV, top 1000 ports).",
               binary="nmap"),
+    SweepTool("verify", "active", ("url",), "One GET of a URL the evidence published (sitemap, robots, archive): "
+              "status, title, content type, security headers, login wall, masked body snippet. Never follows "
+              "redirects."),
+    SweepTool("exposures", "active", ("domain", "ip"), "GET a fixed list of 15 well-known config and metadata paths "
+              "(/.git/HEAD, /.env, /swagger.json, /actuator/env, /server-status...) with soft-404 filtering. Secret "
+              "values are never stored."),
+    SweepTool("origin", "active", ("domain",), "For a CDN-fronted host: find candidate origin IPs serving the same "
+              "certificate or favicon (case evidence, Censys if configured) and confirm by TLS handshake with the "
+              "host's SNI."),
+    SweepTool("github_pivot", "passive", ("github_org",), "Inventory an organization's public repositories, then "
+              "scan up to 5 with trufflehog if installed."),
     SweepTool("dnsx_all", "passive", ("domain",), "Resolve EVERY unchecked discovered host under the root domain "
               "in one dispatch. Target: the root domain."),
     SweepTool("httpx_all", "active", ("domain",), "HTTPS-fingerprint EVERY unchecked in-scope host in one dispatch "

@@ -16,8 +16,8 @@ import time
 import traceback
 from pathlib import Path
 
-from harness import (batch, brief, cases, ioc_export, overlaps, pivots, planner_context, reasoning, run_delta, stix,
-                     sweep_engine)
+from harness import (batch, brief, cases, followup, ioc_export, orgs, overlaps, pivots, planner_context,
+                     reasoning, run_delta, stix, sweep_engine)
 from harness.collectors import (active_probe, github_leaks, github_remote, infra_history, ioc_enrich, kali_runner,
                                 kali_wrappers, tenant_passive)
 from harness.recon import ACTIVE, DNS_TYPES, MAX_BYTES, PASSIVE, Network, clean_facts
@@ -65,6 +65,10 @@ QUESTIONS = {
     "inferred": "What relationship does the analyst propose?",
     **{f"batch-{tool}": f"Which of the case's unchecked hosts did the {tool} batch check, and with what result?"
        for tool in ("dnsx", "httpx", "probe")},
+    "verify": "What does the published URL return, and is it behind a login?",
+    "exposures": "Which well-known configuration and metadata paths does this host expose?",
+    "origin": "Is the server behind the CDN reachable directly?",
+    "github-pivot": "What does the organization publish on GitHub, and do the repositories contain secrets?",
 }
 
 
@@ -146,6 +150,21 @@ def register_parser():
         bulk.add_argument("--force", action="store_true", help="re-check hosts this tool already checked")
         bulk.add_argument("--max-hosts", type=int, default=100)
         bulk.add_argument("--builtin", action="store_true", help="use GhostRecon's built-in collector, not the Kali tool")
+    check = commands.add_parser("verify", allow_abbrev=False, help="GET one published https URL (active)")
+    check.add_argument("--url", required=True)
+    check.add_argument("--mode", choices=("passive", "active"), default="passive")
+    paths = commands.add_parser("exposures", allow_abbrev=False, help="check fixed config/metadata paths (active)")
+    paths.add_argument("--target", required=True)
+    paths.add_argument("--mode", choices=("passive", "active"), default="passive")
+    origin = commands.add_parser("origin", allow_abbrev=False,
+                                 help="find a CDN-fronted host's origin; active mode confirms candidates by TLS")
+    origin.add_argument("--target", required=True)
+    origin.add_argument("--mode", choices=("passive", "active"), default="passive")
+    org = commands.add_parser("github-pivot", allow_abbrev=False,
+                              help="inventory an organization's public repositories, then scan them with trufflehog")
+    org.add_argument("--org", required=True)
+    org.add_argument("--root", help="domain to attribute repository findings to (default: first scope domain)")
+    org.add_argument("--max-repos", type=int, default=5)
     auto = commands.add_parser("auto", allow_abbrev=False, help="run an autonomous recon sweep (planner -> workers)")
     auto.add_argument("--seed", help="root asset to map (a domain by default)")
     auto.add_argument("--kind", choices=("domain", "ip", "github_org"), default="domain")
@@ -197,7 +216,7 @@ def register_parser():
     for command in ("collect", "scan-repo", "scan-github", "probe", "run", "report", "export-iocs",
                     "ingest-secrets", "ingest-intel", "infer", "status", "workspace", "layout", "overlaps",
                     "finding", "triage", "plan", "hash-artifact", "import-stix", "diff", "auto", "ask",
-                    "dnsx-all", "httpx-all", "probe-all"):
+                    "dnsx-all", "httpx-all", "probe-all", "verify", "exposures", "origin", "github-pivot"):
         commands.choices[command].add_argument("--case", dest="case_slug", default=argparse.SUPPRESS)
     return parser
 
@@ -386,6 +405,225 @@ def run(args, db, directory):
 
 
 BATCH_COMMANDS = {"dnsx-all": "dnsx", "httpx-all": "httpx", "probe-all": "probe"}
+FOLLOWUP_COMMANDS = {"verify", "exposures", "origin", "github-pivot"}
+VENDOR_ORGS = orgs.VENDOR_ORGS
+
+
+def sub_dispatch(args, slug, named, *arguments):
+    """Run another GhostRecon command for the same case and state, with all of its own checks."""
+    base = ["--state-dir", str(args.state_dir), "--case", slug if named else "legacy"]
+    if args.cases_dir:
+        base += ["--cases-dir", str(args.cases_dir)]
+    if args.scope and not named:
+        base += ["--scope", str(args.scope)]
+    return dispatch(register_parser().parse_args([*base, *arguments]))
+
+
+def record_case(catalog, slug, named, directory, writer):
+    """Record collected results under the case lock, with run-delta bookkeeping and overlap refresh."""
+    with lock(directory):
+        db = Investigation(directory, named=named)
+        collection = run_delta.Collection(db, cases.stamp())
+        db.run_id = collection.id
+        result = writer(db)
+        collection.finish(db, cases.stamp(), overlaps.for_case(catalog, slug) if named else [])
+        db.save()
+        if named:
+            catalog.touch(slug)
+    if named:
+        with lock(catalog.state):
+            overlaps.refresh(catalog)
+    return result
+
+
+def run_followup(args, catalog, slug, named, directory, scope_path):
+    scope = Scope(scope_path)
+    if args.command == "verify":
+        return run_verify(args, catalog, slug, named, directory, scope)
+    if args.command == "exposures":
+        return run_exposures(args, catalog, slug, named, directory, scope)
+    if args.command == "origin":
+        return run_origin(args, catalog, slug, named, directory, scope)
+    return run_github_pivot(args, catalog, slug, named, directory, scope)
+
+
+def run_verify(args, catalog, slug, named, directory, scope):
+    if args.mode != "active":
+        raise ValueError("verify contacts the target: pass --mode active")
+    host, _, url = followup.parse_url(args.url)
+    if scrub(url) != url:
+        raise ValueError("Expected a URL without credentials")
+    network = Network(scope, "active", rate_limit(directory, jitter=True))
+    facts, sha256, rows, platform = followup.verify(network, url)
+
+    def write(db):
+        edge = pivot(db, "url", url, "verify", "active")
+        return {**observe(db, edge, platform, facts, sha256, rows), "facts": facts}
+
+    return record_case(catalog, slug, named, directory, write)
+
+
+def run_exposures(args, catalog, slug, named, directory, scope):
+    if args.mode != "active":
+        raise ValueError("exposures contacts the target: pass --mode active")
+    host = endpoint(args.target)
+    network = Network(scope, "active", rate_limit(directory, jitter=True))
+    found, summary = followup.exposures(network, host)
+
+    def write(db):
+        edge = pivot(db, "ip" if batch.is_ip(host) else "domain", host, "exposures", "active")
+        artifacts, findings = [], []
+        for facts, sha256, rows, platform in found:
+            recorded = observe(db, edge, platform, facts, sha256, rows)
+            artifacts.append(recorded["artifact"])
+            findings.extend(recorded["findings"])
+            if followup.reportable(facts):
+                findings.append(db.finding(recorded["artifact"], "exposed_service"))
+        evidence = sorted(sha256 for _, sha256, _, _ in found)
+        summary_id = observe(db, edge, "ghostrecon-exposures", summary, followup.json_digest([summary, evidence]))
+        return {"artifacts": [summary_id["artifact"], *artifacts], "findings": list(dict.fromkeys(findings)),
+                "checked": len(summary["checked"]), "exposed": summary["exposed"],
+                "responses": [{key: facts[key] for key in ("path", "http_status", "severity", "signature_matched")}
+                              for facts, _, _, _ in found]}
+
+    return record_case(catalog, slug, named, directory, write)
+
+
+def run_origin(args, catalog, slug, named, directory, scope):
+    host = endpoint(args.target)
+    if scope.excluded(host):
+        raise ValueError("Seed is excluded by investigation scope")
+    if args.mode == "active":
+        scope.require(host)
+    db = Investigation(directory, named=named)
+    fingerprints = followup.host_fingerprints(db, host)
+    cdn_ips = sweep_engine.cdn_addresses(db)
+    passive = Network(scope, "passive", rate_limit(directory))
+    notes, addresses = [], []
+    if not batch.is_ip(host):
+        try:
+            _, answers = passive.dns(host, "A")
+            addresses = [str(ip(value)) for value in answers]
+        except Exception as error:
+            notes.append("DNS lookup failed: " + describe_error(error))
+    else:
+        addresses = [host]
+    cdn_fronted = any(followup.in_cdn(value, cdn_ips) for value in addresses)
+    candidates = followup.local_candidates(db, fingerprints, cdn_ips)
+    censys = []
+    credentials = infra_history.censys_credentials()
+    if credentials:
+        for value in sorted(fingerprints["certificate_sha256"] | fingerprints["tls_spki_sha256"])[:2]:
+            try:
+                facts, sha256, platform = infra_history.cert_pivot(passive, value, credentials)
+            except Exception as error:
+                notes.append("Censys lookup failed: " + describe_error(error))
+                continue
+            censys.append((value, facts, sha256, platform))
+            for match in facts.get("matches", []):
+                candidates.setdefault(match["ip"], set()).add("censys")
+    else:
+        notes.append("Set CENSYS_API_ID and CENSYS_API_SECRET to search Censys for hosts serving this certificate.")
+    if not (fingerprints["certificate_sha256"] or fingerprints["tls_spki_sha256"] or fingerprints["favicon_mmh3"]):
+        notes.append(f"No certificate or favicon fingerprint is recorded for {host}; probe it first.")
+    usable = {}
+    for candidate, sources in candidates.items():
+        try:
+            address = ip(candidate)
+        except ValueError:
+            continue
+        if (address.is_global and not scope.excluded(str(address)) and not followup.in_cdn(address, cdn_ips)
+                and str(address) not in addresses):
+            usable[str(address)] = sorted(sources)
+    chosen = sorted(usable)[:followup.MAX_CANDIDATES]
+    handshakes = []
+    if args.mode == "active" and (fingerprints["certificate_sha256"] or fingerprints["tls_spki_sha256"]):
+        active = Network(scope, "active", rate_limit(directory, jitter=True))
+        for candidate in chosen:
+            try:
+                facts, sha256 = followup.confirm_origin(active, host, candidate, fingerprints)
+                handshakes.append((candidate, facts, sha256, ""))
+            except Exception as error:
+                handshakes.append((candidate, None, None, describe_error(error)))
+
+    def write(db):
+        edge = pivot(db, "ip" if batch.is_ip(host) else "domain", host, "origin", args.mode)
+        artifacts, findings, outcome = [], [], {}
+        for value, facts, sha256, platform in censys:
+            recorded = observe(db, pivot(db, "ioc", value, "cert-pivot", "passive"), platform, facts, sha256)
+            artifacts.append(recorded["artifact"])
+        for candidate, facts, sha256, error in handshakes:
+            if error:
+                outcome[candidate] = error[:200]
+                continue
+            recorded = observe(db, edge, host, facts, sha256)
+            artifacts.append(recorded["artifact"])
+            match = facts["matches_certificate"] or facts["matches_spki"]
+            outcome[candidate] = "serves the target's certificate" if match else "different certificate"
+            if match:
+                findings.append(db.finding(recorded["artifact"], "exposed_service"))
+        summary = {"host": host, "resolved": addresses, "cdn_fronted": cdn_fronted,
+                   "fingerprints": {key: len(values) for key, values in fingerprints.items()},
+                   "candidates": [{"ip": candidate, "sources": usable[candidate],
+                                   "result": outcome.get(candidate, "not contacted (passive mode)"
+                                                         if args.mode != "active" else "not contacted")}
+                                  for candidate in chosen],
+                   "notes": notes}
+        summary_id = observe(db, edge, "ghostrecon-origin", summary,
+                             followup.json_digest([summary, sorted(sha for _, _, sha, _ in handshakes if sha)]))
+        return {"artifacts": [summary_id["artifact"], *artifacts], "findings": list(dict.fromkeys(findings)),
+                "summary": summary}
+
+    return record_case(catalog, slug, named, directory, write)
+
+
+def run_github_pivot(args, catalog, slug, named, directory, scope):
+    org = args.org.strip()
+    if not sweep_engine.GITHUB_ORG.fullmatch(org) or scrub(org) != org:
+        raise ValueError("Expected a GitHub organization handle")
+    if org.lower() in VENDOR_ORGS:
+        raise ValueError(f"{org} is a common third-party vendor, not the target's organization")
+    if not 1 <= args.max_repos <= 20:
+        raise ValueError("--max-repos must be between 1 and 20")
+    db = Investigation(directory, named=named)
+    known = {value.lower() for value in sweep_engine.collect_assets(db, None)["github_org"]}
+    labels = {rule.value.removeprefix("*.").split(".")[0].lower() for rule in scope.allow
+              if not batch.is_ip(rule.value.split("/")[0])}
+    if org.lower() not in known and org.lower() not in labels:
+        raise ValueError(f"{org} was not found in this case's confirmed evidence or scope; scan-github it directly "
+                         "if it belongs to the target")
+    inventory = sub_dispatch(args, slug, named, "scan-github", "--org", org, "--max-repos", str(args.max_repos))
+    db = Investigation(directory, named=named)
+    repositories = []
+    for uid in inventory.get("artifacts", []):
+        facts = db.planner["artifacts"].get(uid, {}).get("facts", {})
+        if isinstance(facts, dict) and facts.get("inventory") == "repositories":
+            repositories += [entry["name"] for entry in facts.get("entries", []) if entry.get("name")]
+    root = user_seed("domain", args.root) if args.root else next(
+        (rule.value.removeprefix("*.") for rule in scope.allow if not batch.is_ip(rule.value.split("/")[0])), None)
+    scans, findings = [], []
+    if not kali_runner.locate("trufflehog"):
+        scans.append({"skipped": "trufflehog is not installed (sudo apt install trufflehog)"})
+    elif not root:
+        scans.append({"skipped": "pass --root DOMAIN to attribute repository findings"})
+    else:
+        for name in repositories[:args.max_repos]:
+            url = f"https://github.com/{org}/{name}"
+            try:
+                result = sub_dispatch(args, slug, named, "collect", "--tool", "trufflehog", "--target", root,
+                                      "--repo", url)
+                findings += result.get("findings", [])
+                scans.append({"repository": name, "findings": len(result.get("findings", []))})
+            except Exception as error:
+                scans.append({"repository": name, "error": describe_error(error)[:200]})
+
+    def write(db):
+        summary = {"org": org, "repositories": repositories[:100], "trufflehog": scans}
+        edge = pivot(db, "organization", org, "github-pivot", "passive")
+        return {**observe(db, edge, "ghostrecon-github-pivot", summary, followup.json_digest(summary)),
+                "repositories": repositories, "trufflehog": scans, "secret_findings": findings}
+
+    return record_case(catalog, slug, named, directory, write)
 
 
 def record_probe_references(db, edge, facts, observed_id):
@@ -857,6 +1095,8 @@ def dispatch(args):
         return start_sweep(args, catalog, slug, named, directory, scope_path)
     if args.command in BATCH_COMMANDS:
         return run_batch(args, catalog, slug, named, directory, scope_path)
+    if args.command in FOLLOWUP_COMMANDS:
+        return run_followup(args, catalog, slug, named, directory, scope_path)
     if args.command == "ask":
         return sweep_engine.ask(directory, args.question, engine=args.engine, describe=describe_error,
                                 invocation_id=args.invocation)
@@ -913,14 +1153,8 @@ def start_sweep(args, catalog, slug, named, directory, scope_path):
     scope = Scope(scope_path)
     if args.kind in {"domain", "ip"} and scope.excluded(value):
         raise ValueError("Seed is excluded by investigation scope")
-    base = ["--state-dir", str(args.state_dir), "--case", slug if named else "legacy"]
-    if args.cases_dir:
-        base += ["--cases-dir", str(args.cases_dir)]
-    if args.scope and not named:
-        base += ["--scope", str(args.scope)]
-
     def execute_tool(arguments):
-        return dispatch(register_parser().parse_args([*base, *arguments]))
+        return sub_dispatch(args, slug, named, *arguments)
 
     echo = None if args.quiet else (lambda line: print(line, file=sys.stderr, flush=True))
     config = sweep_engine.SweepConfig(

@@ -6,6 +6,7 @@ import re
 from urllib.parse import urljoin, urlsplit
 from xml.etree import ElementTree
 
+from ..orgs import github_orgs
 from ..pivots import certificate_pivots, mmh3_favicon_hash
 from ..recon import clean_facts, http_technologies, observation
 from ..scope import domain, endpoint, ip
@@ -120,9 +121,13 @@ def collect(network, host):
             facts["headers"] = {key.lower(): value for key, value in headers
                                 if key.lower() in {"server", "x-powered-by"}}
             if 200 <= status < 300:
+                text = body.decode("utf-8", errors="replace")
                 title = Title()
-                title.feed(body.decode("utf-8", errors="replace"))
+                title.feed(text)
                 facts["title"] = "".join(title.text)
+                linked = github_orgs(text)
+                if linked:
+                    facts["github_orgs"] = linked
         elif path == "/favicon.ico":
             image = any(key.lower() == "content-type" and value.lower().startswith("image/") for key, value in headers)
             icon_format = body.startswith((b"\x00\x00\x01\x00", b"\x89PNG\r\n\x1a\n"))

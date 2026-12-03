@@ -1,0 +1,230 @@
+"""Follow-up collectors that act on leads: verify one URL, check fixed exposure paths, find a CDN origin.
+
+Every request goes through recon.Network, so each one is scope-checked before any I/O: the host and its
+whole CNAME chain must be authorized, the address must be public and not excluded, the connection is
+pinned to that address with verified TLS, only GET is used, and redirects are recorded, never followed.
+Response bodies stay in memory; only typed, credential-masked facts and a SHA-256 of the raw exchange
+are persisted.
+"""
+
+import ipaddress
+import json
+import re
+import secrets as random_tokens
+from urllib.parse import urlsplit
+
+from .collectors.active_probe import Title
+from .pivots import certificate_pivots
+from .recon import clean_facts, observation
+from .scope import endpoint, ip
+from .secrets import digest, scrub
+
+SNIPPET = 300
+LOGIN_FORM = re.compile(r"(?is)<input[^>]+type\s*=\s*[\"']?password|<form[^>]+action\s*=\s*[\"'][^\"']*"
+                        r"(?:login|log-in|signin|sign-in|sso|auth)")
+LOGIN_TEXT = re.compile(r"(?i)\b(?:sign in|log in|login required|unauthori[sz]ed|access denied)\b")
+
+# Fixed, deterministic exposure checks. No wordlists, no guessing beyond this list.
+# path -> (severity, signature that proves the file is what its name says)
+EXPOSURE_PATHS = {
+    "/.git/HEAD": ("high", re.compile(r"^(?:ref: refs/|[0-9a-f]{40}\s*$)")),
+    "/.env": ("high", re.compile(r"(?m)^[A-Z][A-Z0-9_]{1,63}=")),
+    "/server-status": ("high", re.compile(r"(?i)Apache Server Status|Server Version:")),
+    "/swagger.json": ("medium", re.compile(r"\"(?:swagger|openapi)\"\s*:")),
+    "/openapi.json": ("medium", re.compile(r"\"(?:swagger|openapi)\"\s*:")),
+    "/v2/api-docs": ("medium", re.compile(r"\"(?:swagger|openapi)\"\s*:")),
+    "/v3/api-docs": ("medium", re.compile(r"\"(?:swagger|openapi)\"\s*:")),
+    "/graphql": ("medium", re.compile(r"(?i)graphql|\"errors\"\s*:\s*\[|\"data\"\s*:")),
+    "/.well-known/openid-configuration": ("info", re.compile(r"\"issuer\"\s*:")),
+    "/.well-known/jwks.json": ("info", re.compile(r"\"keys\"\s*:\s*\[")),
+    "/actuator/health": ("info", re.compile(r"\"status\"\s*:")),
+    "/actuator/env": ("high", re.compile(r"\"(?:propertySources|activeProfiles)\"\s*:")),
+    "/metrics": ("medium", re.compile(r"(?m)^# (?:HELP|TYPE) ")),
+    "/phpinfo.php": ("high", re.compile(r"(?i)phpinfo\(\)|PHP Version")),
+    "/debug/vars": ("high", re.compile(r"\"(?:memstats|cmdline)\"\s*:")),
+}
+# Never store a preview of these bodies: they are where raw secrets live. /.env keeps variable names only.
+SENSITIVE = {"/.env", "/actuator/env", "/phpinfo.php", "/debug/vars", "/server-status"}
+SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3}
+
+# Published Cloudflare and Fastly edge ranges. Other CDNs are recognized through InternetDB tags and ASNs.
+CDN_RANGES = tuple(ipaddress.ip_network(value) for value in (
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18",
+    "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17",
+    "162.158.0.0/15", "104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+    "151.101.0.0/16", "199.232.0.0/16", "146.75.0.0/16"))
+MAX_CANDIDATES = 10
+
+
+def header(headers, name):
+    return next((value for key, value in headers if key.lower() == name), "")
+
+
+def text_of(body):
+    return body.decode("utf-8", errors="replace")
+
+
+def snippet(text, known=()):
+    return " ".join(scrub(text[:2000], known).split())[:SNIPPET]
+
+
+def parse_url(url):
+    """An https URL on port 443 with a path and no credentials, query or fragment."""
+    if not isinstance(url, str) or len(url) > 400:
+        raise ValueError("Expected an https:// URL")
+    parts = urlsplit(url.strip())
+    if parts.scheme != "https" or parts.username or parts.password or parts.query or parts.fragment:
+        raise ValueError("verify takes an https:// URL without credentials, query string or fragment")
+    if parts.port not in (None, 443):
+        raise ValueError("verify only connects to port 443")
+    host = endpoint(parts.hostname or "")
+    path = parts.path or "/"
+    if not re.fullmatch(r"/[A-Za-z0-9_./~%:@!$&'()*+,;=-]{0,300}", path) or "/../" in path + "/":
+        raise ValueError("Unsupported URL path")
+    authority = f"[{host}]" if ":" in host else host
+    return host, path, f"https://{authority}{path}"
+
+
+def guarded_get(network, host, path):
+    """Scope-checked address, pinned and TLS-verified GET; redirects are returned, never followed."""
+    network.require_active(host)
+    address = network.address(host)
+    if not address.is_global:
+        raise ValueError("The destination address is not public")
+    network.scope.require_address(host, address)
+    return address, network.request(host, address, "GET", path)
+
+
+def verify(network, url):
+    """One GET of a URL the evidence already published. Returns an observation tuple."""
+    host, path, normalized = parse_url(url)
+    address, exchange = guarded_get(network, host, path)
+    status, headers, body = exchange
+    text = text_of(body)
+    content_type = header(headers, "content-type").split(";")[0].strip().lower()[:80]
+    facts = {"url": normalized, "host": host, "address": str(address), "http_status": status,
+             "content_type": content_type, "content_length": len(body)}
+    if 300 <= status < 400 and header(headers, "location"):
+        facts["redirect_location"] = header(headers, "location")[:300]  # recorded, not followed
+    if "html" in content_type:
+        title = Title()
+        title.feed(text[:200000])
+        if title.text:
+            facts["title"] = " ".join("".join(title.text).split())[:200]
+    auth = header(headers, "www-authenticate")
+    login = status in (401, 403) or bool(auth) or bool(LOGIN_FORM.search(text)) or bool(
+        LOGIN_TEXT.search(facts.get("title", "")))
+    facts["auth_wall"] = login
+    if auth:
+        facts["www_authenticate"] = auth.split()[0][:40]  # the scheme only
+    facts["headers"] = {key.lower(): value[:200] for key, value in headers
+                        if key.lower() in {"server", "x-powered-by", "content-security-policy",
+                                           "strict-transport-security", "x-frame-options", "access-control-allow-origin"}}
+    facts["body_snippet"] = snippet(text)
+    return observation(host, exchange, facts)
+
+
+def soft_404(baseline, status, content_type, length):
+    """A catch-all page answers every path the same way; compare with the random-path baseline."""
+    base_status, base_type, base_length = baseline
+    return (status == base_status and content_type == base_type
+            and abs(length - base_length) <= max(64, base_length * 0.05))
+
+
+def exposures(network, host):
+    """Check the fixed exposure paths on one host. Returns (observations, summary facts)."""
+    host = endpoint(host)
+    probe_path = f"/ghostrecon-{random_tokens.token_hex(8)}-not-found"
+    address, (status, headers, body) = guarded_get(network, host, probe_path)
+    baseline = (status, header(headers, "content-type").split(";")[0].strip().lower(), len(body))
+    found, checked = [], []
+    for path, (severity, signature) in EXPOSURE_PATHS.items():
+        network.scope.require_address(host, address)
+        exchange = network.request(host, address, "GET", path)
+        status, headers, body = exchange
+        content_type = header(headers, "content-type").split(";")[0].strip().lower()[:80]
+        checked.append({"path": path, "status": status})
+        if status in (404, 410) or status >= 500 or not body or soft_404(baseline, status, content_type, len(body)):
+            continue
+        text = text_of(body)
+        matched = bool(signature.search(text[:20000]))
+        facts = {"host": host, "address": str(address), "path": path, "url": f"https://{host}{path}",
+                 "http_status": status, "content_type": content_type, "content_length": len(body),
+                 "signature_matched": matched, "severity": severity if matched else "info"}
+        if path == "/.env" and matched:
+            facts["variables"] = sorted(set(re.findall(r"(?m)^([A-Z][A-Z0-9_]{1,63})=", text)))[:50]
+        elif path not in SENSITIVE:
+            facts["preview"] = snippet(text)
+        found.append(observation(host, exchange, facts))
+    summary = {"host": host, "address": str(address), "baseline_status": baseline[0],
+               "checked": checked, "exposed": [obs[0]["path"] for obs in found if obs[0]["signature_matched"]]}
+    return found, summary
+
+
+def reportable(facts):
+    return facts.get("signature_matched") and SEVERITY_RANK.get(facts.get("severity"), 0) >= SEVERITY_RANK["medium"]
+
+
+# Origin discovery -------------------------------------------------------------------------------
+
+def in_cdn(address, cdn_ips=()):
+    address = ip(str(address))
+    return str(address) in cdn_ips or any(address in network for network in CDN_RANGES)
+
+
+def host_fingerprints(db, host):
+    """Certificate, SPKI and favicon fingerprints recorded for this host in confirmed evidence."""
+    found = {"certificate_sha256": set(), "tls_spki_sha256": set(), "favicon_mmh3": set()}
+    planner = db.planner
+    for artifact in planner["artifacts"].values():
+        facts = artifact.get("facts")
+        if artifact.get("confidence") != "confirmed" or not isinstance(facts, dict):
+            continue
+        pivot = planner["pivots"].get(artifact.get("pivot"))
+        seed = planner["seeds"][pivot["seed"]]["value"] if pivot else ""
+        rows = [facts, *[row for row in facts.get("observations", []) if isinstance(row, dict)]]
+        if facts.get("host") != host and seed != host:
+            continue
+        for row in rows:
+            for key in found:
+                if row.get(key) not in (None, ""):
+                    found[key].add(row[key])
+    return found
+
+
+def local_candidates(db, fingerprints, cdn_ips):
+    """Non-CDN addresses in this case's evidence that serve one of the target's fingerprints."""
+    candidates = {}
+    for artifact in db.planner["artifacts"].values():
+        facts = artifact.get("facts")
+        if artifact.get("confidence") != "confirmed" or not isinstance(facts, dict):
+            continue
+        for row in [facts, *[item for item in facts.get("observations", []) if isinstance(item, dict)]]:
+            address = row.get("address") or row.get("ip")
+            if not address:
+                continue
+            matched = [key for key, values in fingerprints.items() if row.get(key) in values]
+            try:
+                usable = matched and ip(address).is_global and not in_cdn(address, cdn_ips)
+            except ValueError:
+                usable = False
+            if usable:
+                candidates.setdefault(str(ip(address)), set()).update(f"case:{key}" for key in matched)
+    return candidates
+
+
+def confirm_origin(network, host, candidate, fingerprints):
+    """TLS handshake to the candidate with the target's SNI; compare what it serves with the target's."""
+    address = ip(candidate)
+    cert, der, version = network.tls_certificate(host, address)
+    pivots = certificate_pivots(der)
+    sha256 = digest(der)
+    facts = {"host": host, "candidate_ip": str(address), "tls_version": version, "certificate_sha256": sha256,
+             "tls_spki_sha256": pivots.get("tls_spki_sha256", ""),
+             "matches_certificate": sha256 in fingerprints["certificate_sha256"],
+             "matches_spki": pivots.get("tls_spki_sha256") in fingerprints["tls_spki_sha256"]}
+    return clean_facts(facts), sha256
+
+
+def json_digest(value):
+    return digest(json.dumps(value, sort_keys=True, ensure_ascii=True).encode("ascii"))
