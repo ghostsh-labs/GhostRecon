@@ -18,6 +18,10 @@ export function bindSweep({form, status, feed, transcripts, inspector, askForm, 
   const until = form.querySelector("#sweep-until");
   const stop = form.querySelector("#sweep-stop");
   const consentLabel = form.querySelector("#sweep-consent");
+  const scopeRules = document.querySelector("#scope-rules");
+  const scopeForm = document.querySelector("#scope-form");
+  const scopeWarning = document.querySelector("#scope-warning");
+  let scope = {allow: [], exclude: []};
   let slug = "";
   let stream;
   let timer;
@@ -31,7 +35,62 @@ export function bindSweep({form, status, feed, transcripts, inspector, askForm, 
   function updateMode() {
     consentLabel.hidden = mode.value !== "active";
     consent.required = mode.value === "active";
+    scopeWarning.hidden = mode.value !== "active" || scope.allow.length > 0;
   }
+
+  function renderScope(data) {
+    scope = {allow: data.allow || [], exclude: data.exclude || []};
+    scopeRules.replaceChildren();
+    if (!scope.allow.length && !scope.exclude.length) scopeRules.append(node("small", "Nothing authorized yet."));
+    for (const [list, excluded] of [[scope.allow, false], [scope.exclude, true]]) {
+      for (const rule of list) {
+        const chip = node("span");
+        chip.className = "scope-chip";
+        chip.dataset.excluded = String(excluded);
+        const remove = node("button", "×");
+        remove.type = "button";
+        remove.setAttribute("aria-label", `Remove ${rule}`);
+        remove.onclick = () => editScope("remove", [rule], excluded);
+        chip.append(node("span", (excluded ? "exclude " : "") + rule), remove);
+        scopeRules.append(chip);
+      }
+    }
+    updateMode();
+  }
+
+  async function loadScope() {
+    const turn = generation;
+    try {
+      const data = await api(route("scope"));
+      if (turn === generation) renderScope(data);
+    } catch (error) {
+      if (turn === generation) scopeRules.replaceChildren(node("small", error.message));
+    }
+  }
+
+  async function editScope(action, rules, exclude) {
+    try {
+      renderScope(await api(route("scope"), {action, rules, exclude}));
+      scopeForm.elements.rule.value = "";
+    } catch (error) {
+      scopeRules.append(node("small", " " + error.message));
+    }
+  }
+
+  scopeForm.addEventListener("submit", event => {
+    event.preventDefault();
+    const rule = scopeForm.elements.rule.value.trim();
+    if (rule) editScope("add", [rule], false);
+  });
+  document.querySelector("#scope-exclude").addEventListener("click", () => {
+    const rule = scopeForm.elements.rule.value.trim();
+    if (rule) editScope("add", [rule], true);
+  });
+  document.querySelector("#scope-root").addEventListener("click", () => {
+    const root = seed.value.trim();
+    if (!root) return seed.reportValidity();
+    editScope("add", kind.value === "domain" ? [root, "*." + root] : [root], false);
+  });
   mode.addEventListener("change", updateMode);
   updateMode();
 
@@ -225,6 +284,7 @@ export function bindSweep({form, status, feed, transcripts, inspector, askForm, 
     }
     connect();
     poll();
+    loadScope();
     loadTranscripts();
     timer = setInterval(poll, 3000);
   };

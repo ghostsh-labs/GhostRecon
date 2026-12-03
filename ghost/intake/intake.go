@@ -26,13 +26,13 @@ func (r Run) Args() ([]string, error) {
 	}
 	switch mode {
 	case "passive":
-		compatible := map[string]string{"ct": "domain", "archive": "domain", "bgp": "asn", "routing": "ip", "github-org": "organization"}
+		compatible := map[string]string{"ct": "domain", "archive": "domain", "bgp": "asn", "routing": "ip", "github-org": "organization", "dns": "domain"}
 		if compatible[r.Source] == "" || compatible[r.Source] != r.Kind {
 			return nil, ErrInvalid
 		}
 	case "active":
-		if !slices.Contains([]string{"dns", "tls", "headers", "robots", "sitemap", "security", "well-known"}, r.Source) ||
-			(r.Kind != "domain" && r.Kind != "ip") || (r.Source == "dns" && r.Kind != "domain") {
+		if !slices.Contains([]string{"tls", "headers", "robots", "sitemap", "security", "well-known"}, r.Source) ||
+			(r.Kind != "domain" && r.Kind != "ip") {
 			return nil, ErrInvalid
 		}
 	default:

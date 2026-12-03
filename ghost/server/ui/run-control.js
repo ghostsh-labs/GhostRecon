@@ -2,8 +2,8 @@
 const sources = {
   passive: {ct: ["Certificate transparency", "domain"], archive: ["Archive index", "domain"],
     bgp: ["Announced prefixes", "asn"], routing: ["IP routing registry", "ip"],
-    "github-org": ["GitHub organization", "organization"]},
-  active: {dns: ["DNS", "domain"], tls: ["TLS certificate", "domain", "ip"],
+    "github-org": ["GitHub organization", "organization"], dns: ["DNS records", "domain"]},
+  active: {tls: ["TLS certificate", "domain", "ip"],
     headers: ["HTTPS headers", "domain", "ip"], robots: ["robots.txt", "domain", "ip"],
     sitemap: ["sitemap.xml", "domain", "ip"], security: ["security.txt", "domain", "ip"],
     "well-known": [".well-known/security.txt", "domain", "ip"]}

@@ -20,8 +20,10 @@ PASSIVE = {
     "bgp": ("stat.ripe.net", "/data/announced-prefixes/data.json", {"asn"}),
     "routing": ("stat.ripe.net", "/data/network-info/data.json", {"ip"}),
     "github-org": ("api.github.com", "/orgs", {"organization"}),
+    # DNS records come from a public resolver; the target's own servers are never contacted directly.
+    "dns": ("dns.google", "/resolve", {"domain"}),
 }
-ACTIVE = {"dns", "tls", "headers", "robots", "sitemap", "security", "well-known"}
+ACTIVE = {"tls", "headers", "robots", "sitemap", "security", "well-known"}
 DNS_TYPES = {"A": 1, "AAAA": 28, "CNAME": 5, "MX": 15, "TXT": 16, "NS": 2}
 METADATA = {
     "robots": "/robots.txt", "sitemap": "/sitemap.xml", "security": "/security.txt",
@@ -145,10 +147,13 @@ class Network:
                     delay = max(delay, wait)
             time.sleep(delay)
 
-    def passive(self, source, kind, value):
+    def passive(self, source, kind, value, record="A"):
         host, path, kinds = PASSIVE[source]
         if self.mode != "passive" or kind not in kinds:
             raise ValueError("Source requires a compatible passive seed")
+        if source == "dns":
+            exchange, answers = self.dns(value, record)
+            return observation(host, exchange, {"record_type": record, "answers": dns_facts(record, answers)})
         if source == "ct":
             return ct_passive.collect(self, value)
         if source == "archive":
@@ -186,7 +191,11 @@ class Network:
         return observation(host, exchange, facts)
 
     def dns(self, host, record, *, for_connection=False):
-        self.require_active(host)
+        # Resolving for a connection must stay inside scope; a lookup alone only respects exclusions.
+        if for_connection:
+            self.require_active(host)
+        elif self.scope.excluded(host):
+            raise ValueError("Seed is excluded by investigation scope")
         path = "/resolve?" + urlencode({"name": host + ".", "type": record})
         exchange = self.fetch("dns.google", ip("8.8.8.8"), "GET", path)
         data = json_response(exchange, "dns.google")
@@ -245,13 +254,9 @@ class Network:
             return sock.getpeercert(), sock.getpeercert(binary_form=True), sock.version()
 
     def active(self, source, kind, host, record):
-        if source not in ACTIVE or kind not in {"domain", "ip"} or (source == "dns" and kind != "domain"):
+        if source not in ACTIVE or kind not in {"domain", "ip"}:
             raise ValueError("Active collection requires a compatible domain or IP seed")
         self.require_active(host)
-        if source == "dns":
-            exchange, answers = self.dns(host, record)
-            facts = dns_facts(record, answers)
-            return observation("dns.google", exchange, {"record_type": record, "answers": facts})
         address = self.address(host)
         if source == "tls":
             cert, binary, version = self.tls_certificate(host, address)

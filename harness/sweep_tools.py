@@ -64,7 +64,8 @@ TOOLS = {tool.name: tool for tool in (
               binary="cloud_enum"),
     SweepTool("trufflehog", "passive", ("repository",), "Unverified secret patterns in a public Git repository; "
               "matches are masked before storage.", binary="trufflehog"),
-    SweepTool("dnsx", "active", ("domain",), "Resolve a host's A/AAAA/CNAME records."),
+    SweepTool("dnsx", "passive", ("domain",), "Resolve a host's A/AAAA/CNAME records through public resolvers. "
+              "Turns hostnames into IP addresses that ioc can enrich."),
     SweepTool("httpx", "active", ("domain", "ip"), "HTTPS root fingerprint: status, title, technologies, TLS.",
               binary="httpx"),
     SweepTool("probe", "active", ("domain", "ip"), "GhostRecon HTTPS probe: certificate, root page, robots, "

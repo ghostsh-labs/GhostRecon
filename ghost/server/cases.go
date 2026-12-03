@@ -31,6 +31,8 @@ type CaseBackend interface {
 	TriageCase(context.Context, string, string, string, bool) (json.RawMessage, error)
 	SaveLayout(context.Context, string, []byte) (json.RawMessage, error)
 	Ask(context.Context, string, string, int64) (json.RawMessage, error)
+	ShowScope(context.Context, string) (json.RawMessage, error)
+	EditScope(context.Context, string, intake.ScopeEdit) (json.RawMessage, error)
 }
 
 type caseRoutes struct {

@@ -83,6 +83,13 @@ def test_case_canvas_drag_reload_and_overlap_panel(tmp_path):
                 playwright.expect(page.locator("#inspector")).to_contain_text("RECON PLANNER")
                 page.locator('#sweep select[name="mode"]').select_option("active")
                 assert page.locator("#sweep-consent").is_visible()
+                playwright.expect(page.locator("#scope-warning")).to_be_visible()
+                page.get_by_role("button", name="Authorize root asset + subdomains").click()
+                playwright.expect(page.locator("#scope-rules .scope-chip")).to_have_text(
+                    ["example.test×", "*.example.test×"])
+                playwright.expect(page.locator("#scope-warning")).to_be_hidden()
+                page.get_by_role("button", name="Remove *.example.test").click()
+                playwright.expect(page.locator("#scope-rules .scope-chip")).to_have_count(1)
                 page.locator('#sweep select[name="mode"]').select_option("passive")
                 page.locator('#run input[name="seed"]').fill("invalid")
                 page.get_by_role("button", name="Run pivot").click()

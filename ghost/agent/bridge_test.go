@@ -32,7 +32,7 @@ func TestBridgeUsesIsolatedScope(t *testing.T) {
 		t.Fatalf("snapshot: %s, %v", snapshot, err)
 	}
 	_, err = b.Run(context.Background(), intake.Run{Mode: "active",
-		Source: "dns", Kind: "domain", Seed: "example.test"})
+		Source: "tls", Kind: "domain", Seed: "example.test"})
 	if err == nil {
 		t.Fatal("empty active scope was accepted")
 	}

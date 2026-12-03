@@ -49,6 +49,19 @@ func (f *caseFixture) Ask(_ context.Context, slug, question string, invocation i
 	return f.ask(slug, question, invocation)
 }
 
+func (f *caseFixture) ShowScope(_ context.Context, slug string) (json.RawMessage, error) {
+	return json.RawMessage(`{"allow":[],"exclude":[]}`), nil
+}
+func (f *caseFixture) EditScope(_ context.Context, slug string, edit intake.ScopeEdit) (json.RawMessage, error) {
+	if _, err := edit.Args(); err != nil {
+		return nil, err
+	}
+	f.askedMu.Lock()
+	f.asked = append(f.asked, "scope:"+edit.Action+":"+strings.Join(edit.Rules, ","))
+	f.askedMu.Unlock()
+	return json.RawMessage(`{"allow":["example.test"],"exclude":[]}`), nil
+}
+
 type sweepFixture struct {
 	mu      sync.Mutex
 	started []intake.Sweep
@@ -279,5 +292,27 @@ func TestAskRouteValidatesAndAllowsOneQuestionPerCase(t *testing.T) {
 	close(release)
 	if code := <-done; code != 200 {
 		t.Fatalf("slow ask returned %d", code)
+	}
+}
+
+func TestScopeRoutesValidateEdits(t *testing.T) {
+	backend := &caseFixture{}
+	handler, _ := dashboard(t, backend, &sweepFixture{})
+	if code := call(t, handler, "GET", "/api/cases/legacy/scope", "").Code; code != 200 {
+		t.Fatalf("show returned %d", code)
+	}
+	ok := call(t, handler, "POST", "/api/cases/client-a/scope", `{"action":"add","rules":["example.test","*.example.test"]}`)
+	if ok.Code != 200 || backend.asked[0] != "scope:add:example.test,*.example.test" {
+		t.Fatalf("add returned %d, %v", ok.Code, backend.asked)
+	}
+	for _, body := range []string{`{"action":"wipe","rules":["a.test"]}`, `{"action":"add","rules":[]}`,
+		`{"action":"add","rules":["--exclude"]}`, `{"action":"add","rules":["a b"]}`} {
+		if code := call(t, handler, "POST", "/api/cases/client-a/scope", body).Code; code != http.StatusBadRequest {
+			t.Errorf("%s returned %d", body, code)
+		}
+	}
+	if code := call(t, handler, "POST", "/api/cases/client-a/scope", `{"action":"add","rules":["a.test"]}`,
+		"http://evil.test").Code; code != http.StatusForbidden {
+		t.Fatalf("cross-origin scope edit returned %d", code)
 	}
 }

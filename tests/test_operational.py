@@ -175,7 +175,7 @@ def test_engine_cannot_run_queued_work(case, monkeypatch, capsys, planning_mode,
         assert engine_name == "claude"
         assert context["mode"] == planning_mode
         return patch({"pivot_intents": [], "correlations": [],
-                      "next": [{"seed": reference, "source": "dns", "mode": "active"}]})
+                      "next": [{"seed": reference, "source": "tls", "mode": "active"}]})
 
     monkeypatch.setattr(reasoning, "invoke", engine)
     assert run(case, "run", "--mode", planning_mode) == (0 if accepted else 1)

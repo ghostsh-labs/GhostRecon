@@ -320,8 +320,7 @@ def test_prompts_and_tool_registry_stay_recon_only():
     assert "READ-ONLY" in sweep_engine.ASK_SYSTEM
     for forbidden in ("nuclei", "ffuf", "katana", "gitleaks"):
         assert forbidden not in sweep_tools.TOOLS
-    assert {name for name, tool in sweep_tools.TOOLS.items() if tool.tier == "active"} == {"dnsx", "httpx", "probe",
-                                                                                         "nmap"}
+    assert {name for name, tool in sweep_tools.TOOLS.items() if tool.tier == "active"} == {"httpx", "probe", "nmap"}
     assert "leaked_credential" not in sweep_engine.EXPOSURE_CATEGORIES
     for text in (planner, sweep_engine.ANALYZER_SYSTEM):
         assert "bug-bounty" not in text.lower() and "proof of concept" not in text.lower()
@@ -332,7 +331,7 @@ def test_passive_planner_payload_lists_only_usable_tools(case):
     sweep(case, planner, Tools(case))
     payload = planner.planner_payloads()[0]
     names = {tool["name"] for tool in payload["tools"]}
-    assert names == {"ct", "archive", "tenant", "ioc", "scan-github"}
+    assert names == {"ct", "archive", "tenant", "ioc", "scan-github", "dnsx"}
     assert payload["unavailable_tools"]["nmap"] == "active tools need --mode active"
     assert payload["unavailable_tools"]["pdns"] == "set OTX_API_KEY"
     assert payload["authorized_scope"]["excluded"] == ["excluded.example.test"]
@@ -471,3 +470,29 @@ def test_stall_guard_ignores_rerecorded_evidence_without_new_assets(case):
     result = sweep(case, Chaser([]), tools, max_rounds=20)
     assert result["new_artifacts"] >= 5 and result["rounds"] == sweep_engine.STALL_ROUNDS
     assert "No new assets or exposures" in result["stop_reason"]
+
+
+def test_circuit_breaker_disables_a_provider_that_keeps_refusing(case):
+    hosts = [f"a{i}.example.test" for i in range(6)]
+    record(case, "ct", "example.test", hosts)
+    refused = ConnectionRefusedError("refused")
+    tools = Tools(case, {("archive", name): refused for name in hosts})
+    planner = Planner([[{"tool": "archive", "target": name} for name in hosts[:3]],
+                       [{"tool": "archive", "target": name} for name in hosts[3:]], []])
+    sweep(case, planner, tools)
+    assert len(tools.calls) == 3
+    second = planner.planner_payloads()[1]
+    assert "archive" not in {tool["name"] for tool in second["tools"]}
+    assert second["unavailable_tools"]["archive"].startswith("provider kept failing (3 in a row)")
+
+
+def test_active_mode_with_empty_scope_turns_active_tools_off_and_says_so(case):
+    write_scope(case, [])
+    planner = Planner([[{"tool": "probe", "target": "example.test"}], []])
+    tools = Tools(case)
+    sweep(case, planner, tools, mode="active", scope=Scope(case / "scope.json"))
+    assert tools.calls == []
+    payload = planner.planner_payloads()[0]
+    assert not {"httpx", "probe", "nmap"} & {tool["name"] for tool in payload["tools"]}
+    assert "authorizes no targets" in payload["unavailable_tools"]["probe"]
+    assert any("scope authorizes no targets" in row["summary"] for row in activity(case) if row["kind"] == "warning")

@@ -53,7 +53,6 @@ def test_kali_check_uses_path_only(case, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize(("tool", "approved", "outside"), [
-    ("dnsx", "www.example.test", "outside.test"),
     ("httpx", "www.example.test", "outside.test"),
     ("nmap", "1.1.1.1", "9.9.9.9"),
 ])
@@ -179,3 +178,22 @@ def test_planner_samples_confirmed_records_and_tracks_delta(case, monkeypatch, c
     capsys.readouterr()
     assert run(case, "run", "--dry-run") == 0
     assert json.loads(capsys.readouterr().out)["context"]["state"]["delta"]["confirmed"] == 0
+
+
+def test_passive_dns_lookup_needs_no_scope_and_drops_excluded_names(case, monkeypatch, capsys):
+    def request(self, host, address, method, path):
+        assert (host, method) == ("dns.google", "GET")
+        return 200, [], json.dumps({"Status": 0, "Answer": [
+            {"type": 5, "name": "shop.example.test.", "data": "excluded.example.test."},
+            {"type": 5, "name": "shop.example.test.", "data": "edge.cdn.test."},
+            {"type": 1, "name": "edge.cdn.test.", "data": "1.1.1.1"},
+            {"type": 1, "name": "edge.cdn.test.", "data": "9.9.9.9"}]}).encode()
+
+    monkeypatch.setattr(Network, "request", request)
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    assert run(case, "collect", "--tool", "dnsx", "--target", "shop.example.test", "--builtin") == 0
+    facts = artifact(case, capsys)["facts"]
+    assert facts == {"record_type": "A", "answers": ["1.1.1.1"], "hostnames": ["edge.cdn.test"]}
+    assert run(case, "run", "--source", "dns", "--kind", "domain", "--seed", "shop.example.test",
+               "--record", "A") == 0
+    assert run(case, "collect", "--tool", "dnsx", "--target", "excluded.example.test", "--builtin") == 1

@@ -54,7 +54,7 @@ func TestInvestigationGate(t *testing.T) {
 	}{
 		{"https://external.test", host, "{\"mode\":\"active\"}", 403},
 		{"http://" + host, "external.test", "{\"mode\":\"active\"}", 403},
-		{"http://" + host, host, "{\"source\":\"dns\",\"kind\":\"domain\",\"seed\":\"example.test\"}", 400},
+		{"http://" + host, host, "{\"source\":\"tls\",\"kind\":\"domain\",\"seed\":\"example.test\"}", 400},
 		{"http://" + host, host, "{\"source\":\"ct\",\"kind\":\"domain\",\"seed\":\"example.test\",\"method\":\"POST\"}", 400},
 		{"http://" + host, host, "{\"source\":\"ct\",\"kind\":\"domain\",\"seed\":\"example.test\",\"rate\":500}", 400},
 		{"http://" + host, host, "{\"source\":\"ct\",\"kind\":\"domain\",\"seed\":\"example.test\"}", 200},

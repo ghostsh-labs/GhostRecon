@@ -68,3 +68,29 @@ func (s Sweep) Args() ([]string, error) {
 	}
 	return args, nil
 }
+
+// ScopeEdit adds or removes authorization rules in one case's scope file. Python normalizes and
+// validates every rule again; this only bounds the shape of the request.
+type ScopeEdit struct {
+	Action  string   `json:"action"`
+	Rules   []string `json:"rules"`
+	Exclude bool     `json:"exclude"`
+}
+
+func (s ScopeEdit) Args() ([]string, error) {
+	if (s.Action != "add" && s.Action != "remove") || len(s.Rules) == 0 || len(s.Rules) > 20 {
+		return nil, ErrInvalid
+	}
+	args := []string{"scope", s.Action}
+	for _, rule := range s.Rules {
+		rule = strings.TrimSpace(rule)
+		if rule == "" || len(rule) > 253 || strings.HasPrefix(rule, "-") || strings.ContainsAny(rule, " \t\r\n\\") {
+			return nil, ErrInvalid
+		}
+		args = append(args, rule)
+	}
+	if s.Exclude {
+		args = append(args, "--exclude")
+	}
+	return args, nil
+}

@@ -105,7 +105,7 @@ def test_cli_reports_specific_reason_instead_of_generic_rejection(case, capsys):
     assert "rejected the operation" not in error
 
     assert run(case, "run", "--mode", "active", "--kind", "domain", "--seed", "www.example.test",
-               "--source", "dns", "--record", "A") == 1
+               "--source", "tls") == 1
     error = capsys.readouterr().err
     assert "outside investigation scope" in error and "scope add" in error
 

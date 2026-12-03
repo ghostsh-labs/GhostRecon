@@ -414,6 +414,26 @@ func (routes *caseRoutes) registerSweeps(mux *http.ServeMux, host string) {
 		result, err := routes.backend.Ask(r.Context(), slug, question, input.Invocation)
 		reply(w, result, err)
 	})
+	mux.HandleFunc("GET /api/cases/{slug}/scope", func(w http.ResponseWriter, r *http.Request) {
+		slug, ok := caseOf(w, r, r.PathValue("slug"))
+		if !ok {
+			return
+		}
+		result, err := routes.backend.ShowScope(r.Context(), slug)
+		reply(w, result, err)
+	})
+	mux.HandleFunc("POST /api/cases/{slug}/scope", func(w http.ResponseWriter, r *http.Request) {
+		slug, ok := caseOf(w, r, r.PathValue("slug"))
+		if !ok {
+			return
+		}
+		var edit intake.ScopeEdit
+		if !decode(w, r, &edit, host) {
+			return
+		}
+		result, err := routes.backend.EditScope(r.Context(), slug, edit)
+		reply(w, result, err)
+	})
 	mux.HandleFunc("GET /api/stream", func(w http.ResponseWriter, r *http.Request) {
 		slug, ok := caseOf(w, r, r.URL.Query().Get("case"))
 		if !ok {

@@ -64,6 +64,17 @@
         <button id="sweep-until" type="button">Run until stop</button>
         <button id="sweep-stop" type="button" disabled>Stop</button>
       </form>
+      <div class="scope-box">
+        <div class="scope-head"><strong>Authorized scope</strong><small>Active tools (httpx, probe, nmap) only touch targets listed here.</small></div>
+        <div id="scope-rules" class="scope-rules"></div>
+        <form id="scope-form" class="scope-form">
+          <input name="rule" maxlength="253" placeholder="host, *.domain, IP or CIDR" aria-label="Scope rule">
+          <button type="submit">Authorize</button>
+          <button id="scope-exclude" type="button">Exclude</button>
+          <button id="scope-root" type="button">Authorize root asset + subdomains</button>
+        </form>
+        <p id="scope-warning" class="scope-warning" hidden>Active mode needs authorized targets. Nothing is in this case's scope yet, so the sweep would run passive tools only.</p>
+      </div>
       <ol id="activity" class="activity" aria-label="Sweep activity"></ol>
     </section>
     <div class="columns" id="canvas-workspace">

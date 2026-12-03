@@ -16,8 +16,8 @@ from ..secrets import detect, digest, scrub
 
 BINARIES = ("subfinder", "amass", "theHarvester", "gau", "getallurls", "dnsx", "httpx", "httpx-toolkit", "nmap",
             "trufflehog", "cloud_enum", "dnstwist")
-PASSIVE_TOOLS = ("subfinder", "gau", "harvester", "trufflehog", "amass", "cloud_enum", "dnstwist")
-ACTIVE_TOOLS = ("dnsx", "httpx", "nmap")
+PASSIVE_TOOLS = ("subfinder", "gau", "harvester", "trufflehog", "amass", "cloud_enum", "dnstwist", "dnsx")
+ACTIVE_TOOLS = ("httpx", "nmap")
 PUBLIC_PATHS = {"/robots.txt", "/sitemap.xml", "/.well-known/security.txt", "/docs",
                 "/api-docs", "/openapi.json", "/swagger.json"}
 MAX_NAMES = 500
@@ -246,9 +246,19 @@ def import_evidence(tool, scope, target, raw, *, network=None):
 
 
 def dns_observation(network, target):
-    exchange, answers = network.dns(target, "A", for_connection=True)
-    for address in answers:
-        public_address(network.scope, target, ip(address))
-    chain = network.scoped_cname_chain(target, json_response(exchange).get("Answer", []))
-    facts = {"record_type": "A", "answers": dns_facts("A", answers), "hostnames": chain[1:]}
+    """A record lookup through the public resolver. Passive: aliases and addresses are observations,
+    with excluded names and addresses dropped. Active mode keeps the stricter scoped-chain check."""
+    if network.mode == "active":
+        exchange, answers = network.dns(target, "A", for_connection=True)
+        for address in answers:
+            public_address(network.scope, target, ip(address))
+        chain = network.scoped_cname_chain(target, json_response(exchange).get("Answer", []))
+        facts = {"record_type": "A", "answers": dns_facts("A", answers), "hostnames": chain[1:]}
+        return observation("dns.google", exchange, facts)
+    exchange, answers = network.dns(target, "A")
+    rows = json_response(exchange).get("Answer", [])
+    aliases = sorted({name for row in rows if row.get("type") == 5
+                      and (name := kali_imports.safe_name(str(row.get("data", "")), network.scope))})
+    addresses = [address for value in answers if (address := kali_imports.safe_ip(value, network.scope))]
+    facts = {"record_type": "A", "answers": addresses, "hostnames": aliases[:30]}
     return observation("dns.google", exchange, facts)

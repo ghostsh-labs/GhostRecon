@@ -36,6 +36,7 @@ WORKERS = 3
 DEFAULT_ROUNDS, MAX_ROUNDS = 10, 40
 DEFAULT_TOOL_CALLS, MAX_TOOL_CALLS = 50, 500
 STALL_ROUNDS = 5
+CIRCUIT_BREAKER = 3  # consecutive transient failures before a tool is disabled for the sweep
 MAX_INTENTS = 6
 ASSET_SAMPLE = 40
 RECENT_SAMPLE = 30
@@ -298,6 +299,12 @@ class Sweep:
         self.root_domain = cfg.seed_value if cfg.seed_kind == "domain" else None
         self.usable, self.missing = sweep_tools.available(cfg.mode)
         self.failed_targets = {}  # (tool, message) -> targets it failed on this sweep
+        self.transient_streak = {}  # tool -> consecutive rate-limit/connection failures
+        self.scope_empty = cfg.mode == "active" and not cfg.scope.allow
+        if self.scope_empty:
+            for name in [name for name, tool in self.usable.items() if tool.tier == "active"]:
+                self.usable.pop(name)
+                self.missing[name] = "the case scope authorizes no targets yet (add them with scope add)"
 
     # Recording -------------------------------------------------------------------------
 
@@ -450,6 +457,8 @@ class Sweep:
             self.note("worker", "error", f"{name} {target}: {message}", tool=name, target=target, error=True)
             self.disable_if_broken(name, target, message)
             return
+        with self.counters.lock:
+            self.transient_streak[name] = 0
         ids = result_artifacts(result)
         fresh = [uid for uid in ids if uid not in before]
         self.store.finish_tool(tool_run, "completed", len(fresh), message=str(result.get("note") or result.get("message") or ""))
@@ -461,17 +470,24 @@ class Sweep:
     def disable_if_broken(self, name, target, message):
         """Take a tool out of this sweep when it cannot work here: an environment error, or the same
         non-transient error on two different targets."""
-        if TRANSIENT.search(message):
-            return
         with self.counters.lock:
-            targets = self.failed_targets.setdefault((name, message), set())
-            targets.add(target)
-            broken = ENVIRONMENT.search(message) or len(targets) >= 2
-            if not broken or name in self.missing:
-                return
-            self.usable.pop(name, None)
-            self.missing[name] = f"failed this sweep: {message[:160]}"
-        self.note("system", "warning", f"Disabled {name} for the rest of this sweep: {message[:200]}", tool=name)
+            if TRANSIENT.search(message):
+                # Circuit breaker: a provider that keeps rate-limiting or refusing us is done for this sweep.
+                self.transient_streak[name] = self.transient_streak.get(name, 0) + 1
+                if self.transient_streak[name] < CIRCUIT_BREAKER or name in self.missing:
+                    return
+                self.usable.pop(name, None)
+                self.missing[name] = f"provider kept failing ({CIRCUIT_BREAKER} in a row): {message[:120]}"
+                reason = self.missing[name]
+            else:
+                targets = self.failed_targets.setdefault((name, message), set())
+                targets.add(target)
+                broken = ENVIRONMENT.search(message) or len(targets) >= 2
+                if not broken or name in self.missing:
+                    return
+                self.usable.pop(name, None)
+                self.missing[name] = reason = f"failed this sweep: {message[:160]}"
+        self.note("system", "warning", f"Disabled {name} for the rest of this sweep: {reason}", tool=name)
 
     def failure_state(self):
         """Pairs the planner may not propose again, and the failure list it is shown.
@@ -581,6 +597,10 @@ class Sweep:
                 tools = ", ".join(self.usable) or "none"
                 self.note("system", "round", f"Recon sweep {self.run_id} started on {cfg.seed_value} "
                           f"({cfg.mode} mode; tools: {tools})")
+                if self.scope_empty:
+                    self.note("system", "warning", "Active mode, but the case scope authorizes no targets, so httpx, "
+                              "probe and nmap are off. Authorize targets in the dashboard's Scope row or with "
+                              f"ghostrecon.py scope add {cfg.seed_value} '*.{cfg.seed_value}'.")
                 state, reason = self.loop()
             except EngineError as error:
                 reason = str(error)

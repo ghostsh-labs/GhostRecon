@@ -124,6 +124,20 @@ func (b Bridge) call(ctx context.Context, args ...string) (json.RawMessage, erro
 	return b.caseCall(ctx, "", nil, args...)
 }
 
+// ShowScope returns a case's authorization scope.
+func (b Bridge) ShowScope(ctx context.Context, slug string) (json.RawMessage, error) {
+	return b.caseCall(ctx, slug, nil, "scope", "show")
+}
+
+// EditScope adds or removes scope rules for a case.
+func (b Bridge) EditScope(ctx context.Context, slug string, edit intake.ScopeEdit) (json.RawMessage, error) {
+	args, err := edit.Args()
+	if err != nil {
+		return nil, err
+	}
+	return b.caseCall(ctx, slug, nil, args...)
+}
+
 // Ask sends a read-only question about a case's recorded sweep transcripts to the engine.
 // invocation > 0 limits the context to that one transcript.
 func (b Bridge) Ask(ctx context.Context, slug, question string, invocation int64) (json.RawMessage, error) {

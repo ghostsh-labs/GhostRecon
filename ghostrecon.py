@@ -245,8 +245,6 @@ def validate_collection(scope, mode, source, kind, value):
     if kind in {"domain", "ip"} and scope.excluded(value):
         raise ValueError("Seed is excluded by investigation scope")
     if mode == "active" and source in ACTIVE and kind in {"domain", "ip"}:
-        if source == "dns" and kind != "domain":
-            raise ValueError("DNS requires a domain")
         scope.require(value)
     elif mode != "passive" or kind not in PASSIVE_KINDS.get(source, ()):
         raise ValueError("Source, seed and investigation mode do not match")
@@ -266,7 +264,7 @@ def collect(args, db, directory, scope, value):
         return {"artifacts": [row["artifact"] for row in results],
                 "findings": [finding for row in results for finding in row["findings"]]}
     action = network.active if args.mode == "active" else network.passive
-    options = (args.record or "A",) if args.mode == "active" else ()
+    options = (args.record or "A",) if args.mode == "active" or args.source == "dns" else ()
     facts, sha256, rows, platform = action(args.source, args.kind, value, *options)
     edge = pivot(db, args.kind, scrub(value), args.source, args.mode)
     return observe(db, edge, scrub(platform), clean_facts(facts), sha256, rows)

@@ -92,7 +92,7 @@ def test_active_run_is_scope_checked_before_launch(case, monkeypatch, capsys):
     assert run(case, "collect", "--mode", "active", "--tool", "nmap", "--target", "8.8.8.8") == 1
     assert "scope add" in capsys.readouterr().err
     assert run(case, "collect", "--mode", "active", "--tool", "httpx", "--target", "outside.test") == 1
-    assert run(case, "collect", "--tool", "dnsx", "--target", "www.example.test") == 1
+    assert run(case, "collect", "--tool", "httpx", "--target", "www.example.test") == 1
     assert "requires --mode active" in capsys.readouterr().err
     assert run(case, "collect", "--mode", "active", "--tool", "nmap", "--target", "www.example.test") == 1
     assert "needs an IP address" in capsys.readouterr().err
@@ -112,7 +112,7 @@ def test_dnsx_run_feeds_target_on_stdin(case, monkeypatch, capsys):
     installed(monkeypatch, "dnsx")
     calls = fake_tool(monkeypatch, json.dumps({"host": "www.example.test", "a": ["1.1.1.1"], "aaaa": ["2606:4700::1"],
                                                "cname": ["edge.cdn.test"]}).encode() + b"\n")
-    assert run(case, "collect", "--mode", "active", "--tool", "dnsx", "--target", "www.example.test") == 0
+    assert run(case, "collect", "--tool", "dnsx", "--target", "www.example.test") == 0
     assert calls[0]["input"] == b"www.example.test\n"
     facts = result(capsys)["facts"]
     assert facts["a"] == ["1.1.1.1"] and facts["aaaa"] == ["2606:4700::1"] and facts["hostnames"] == ["edge.cdn.test"]
@@ -121,7 +121,7 @@ def test_dnsx_run_feeds_target_on_stdin(case, monkeypatch, capsys):
 def test_dnsx_run_with_no_answers_reports_it(case, monkeypatch, capsys):
     installed(monkeypatch, "dnsx")
     fake_tool(monkeypatch, b"")
-    assert run(case, "collect", "--mode", "active", "--tool", "dnsx", "--target", "www.example.test") == 1
+    assert run(case, "collect", "--tool", "dnsx", "--target", "www.example.test") == 1
     assert "dnsx returned no result for www.example.test" in capsys.readouterr().err
 
 
