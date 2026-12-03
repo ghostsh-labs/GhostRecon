@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from .collectors import kali_runner
 
 KINDS = ("domain", "ip", "github_org", "repository")
+# Batch tools check every unchecked host in one dispatch; their target is always the root domain.
+BATCH = {"dnsx_all": "dnsx", "httpx_all": "httpx", "probe_all": "probe"}
 
 
 @dataclass(frozen=True)
@@ -39,6 +41,11 @@ class SweepTool:
         if name == "dnsx":
             # GhostRecon's resolver uses DNS-over-HTTPS, which works where VPNs block outside DNS servers.
             return ["collect", "--tool", "dnsx", "--target", target, "--builtin"]
+        if name in BATCH:
+            command = [name.replace("_", "-"), "--root", target, "--max-hosts", "100"]
+            if name == "dnsx_all":
+                command.append("--builtin")  # same VPN-safe resolver as single dnsx
+            return command + (["--mode", "active"] if self.tier == "active" else [])
         if name == "trufflehog":
             return ["collect", "--tool", "trufflehog", "--target", root_domain, "--repo", target]
         mode = ["--mode", "active"] if self.tier == "active" else []
@@ -75,6 +82,12 @@ TOOLS = {tool.name: tool for tool in (
               "sitemap, security.txt, favicon."),
     SweepTool("nmap", "active", ("ip",), "TCP connect scan with service detection (nmap -sT -sV, top 1000 ports).",
               binary="nmap"),
+    SweepTool("dnsx_all", "passive", ("domain",), "Resolve EVERY unchecked discovered host under the root domain "
+              "in one dispatch. Target: the root domain."),
+    SweepTool("httpx_all", "active", ("domain",), "HTTPS-fingerprint EVERY unchecked in-scope host in one dispatch "
+              "(httpx if installed, otherwise a guarded HEAD /). Target: the root domain."),
+    SweepTool("probe_all", "active", ("domain",), "Run the GhostRecon probe on EVERY unchecked in-scope host in one "
+              "dispatch. Target: the root domain."),
 )}
 
 

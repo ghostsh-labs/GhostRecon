@@ -24,7 +24,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import planner_context, reasoning, sweep_tools
+from . import batch, planner_context, reasoning, sweep_tools
 from .ioc_export import indicators, normalize
 from .overlaps import repositories
 from .scope import domain, ip
@@ -48,7 +48,9 @@ HEARTBEAT_SECONDS = 5
 GITHUB_ORG = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
 GITHUB_REPO = re.compile(r"https://github\.com/([A-Za-z0-9-]{1,39})/([A-Za-z0-9_.-]{1,100})")
 # Subdomain sources: one run on the root domain already covers every subdomain beneath it.
-ROOT_ONLY = {"ct", "subfinder", "amass", "harvester", "gau", "dnstwist", "cloud_enum"}
+ROOT_ONLY = {"ct", "subfinder", "amass", "harvester", "gau", "dnstwist", "cloud_enum", *sweep_tools.BATCH}
+# With this many hosts unchecked by a tool, the single-host form is refused in favor of the batch form.
+BATCH_THRESHOLD = 3
 # Failures that may clear on a retry; a pair gets one retry per sweep.
 TRANSIENT = re.compile(r"HTTP 429|rate limited|HTTP 5\d\d|provider unavailable|timed out|timeout|Connection failed|"
                        r"did not finish within|DNS lookup for the provider failed|Malformed HTTP response", re.I)
@@ -61,7 +63,7 @@ ENVIRONMENT = re.compile(r"sudo: a password is required|is not installed|not on 
 # Shared CDN edges: scanning these addresses probes the CDN, not the organization's own servers.
 CDN_ASNS = {"AS13335", "AS209242", "AS54113", "AS20940", "AS16625", "AS60068", "AS13414"}
 SOURCE_TOOL = {"ct": "ct", "archive": "archive", "tenant": "tenant", "pdns": "pdns", "ioc-enrich": "ioc",
-               "github-inventory": "scan-github", "probe": "probe"}
+               "github-inventory": "scan-github", "probe": "probe", "dns": "dnsx"}
 
 RELATIONSHIPS = ("shared_infrastructure", "possible_ownership", "possible_alias", "third_party_hosting",
                  "environment_hint")
@@ -87,12 +89,15 @@ RECON_PLANNER_SYSTEM = (
     "them; a host that does not resolve cannot be probed.\n"
     "6. Reconnaissance only: no logins, state changes, fuzzing, brute force, exploitation or credential "
     "validation.\n"
-    "7. Tools marked root_only (subdomain sources such as ct, subfinder, amass, harvester, gau) already cover every "
-    "subdomain when run on the root domain; never run them on a subdomain.\n"
-    "9. Addresses in CDN_EDGE_IPS belong to a shared CDN, not the organization: never port-scan them; fingerprint "
-    "the hostnames instead.\n"
+    "7. Tools marked root_only (subdomain sources such as ct, subfinder, amass, harvester, gau, and the *_all batch "
+    "tools) take the root domain as target; never run them on a subdomain.\n"
     "8. Read FAILED: never re-propose a failed tool+target unless it is marked retry_allowed, and never propose a "
     "tool listed under UNAVAILABLE_TOOLS.\n"
+    "9. Addresses in CDN_EDGE_IPS belong to a shared CDN, not the organization: never port-scan them; fingerprint "
+    "the hostnames instead.\n"
+    "10. UNCHECKED_HOSTS counts hosts each per-host tool has not covered. When 2 or more are pending, use the batch "
+    "tool (dnsx_all, httpx_all, probe_all) instead of one call per host; keep dnsx, httpx and probe for a single "
+    "newly discovered host.\n"
     "Output ONLY a JSON array of at most MAX_INTENTS objects, each "
     '{"tool":"<name from TOOLS>","target":"<asset>","reason":"<what this should reveal and why now>"}. '
     "Output [] only when no new useful recon step remains."
@@ -364,6 +369,8 @@ class Sweep:
     def situation(self, db, done, previous_assets, failed=()):
         failed = list(failed)
         self.cdn = cdn_addresses(db)
+        self.pending = {tool: len(batch.pending_hosts(db, self.cfg.scope, tool, root=self.root_domain)[0])
+                        for tool in batch.TOOLS} if self.root_domain else {}
         assets = collect_assets(db, self.root_domain)
         if self.cfg.seed_value not in assets[self.cfg.seed_kind]:
             assets[self.cfg.seed_kind].append(self.cfg.seed_value)
@@ -383,6 +390,7 @@ class Sweep:
                       for tool in self.usable.values()],
             "unavailable_tools": self.missing,
             "failed": failed[-40:],
+            "unchecked_hosts": self.pending,
             "cdn_edge_ips": sorted(self.cdn)[:40],
             "assets": {kind: values[:ASSET_SAMPLE] for kind, values in assets.items()},
             "asset_counts": {kind: len(values) for kind, values in assets.items()},
@@ -427,8 +435,21 @@ class Sweep:
             raise Rejected("trufflehog needs a domain seed to attribute its evidence")
         if kind in {"domain", "ip"} and self.cfg.scope.excluded(target):
             raise Rejected(f"{target} is excluded by the case scope")
+        if name in sweep_tools.BATCH:
+            # A batch filters its own hosts (exclusions, and scope for active tools), so it is judged by what it
+            # still has to check rather than by the root's own scope entry or by earlier runs.
+            if not self.root_domain or target != self.root_domain:
+                raise Rejected(f"{name} takes the root domain as target")
+            if not self.pending.get(sweep_tools.BATCH[name]):
+                raise Rejected(f"{name}: no unchecked hosts left for {sweep_tools.BATCH[name]}")
+            if (name, target) in chosen:
+                raise Rejected(f"{name} already chosen this round")
+            return name, target, scrub(str(item.get("reason", "")))[:300]
         if tool.tier == "active" and not self.cfg.scope.includes(target):
             raise Rejected(f"{name} on {target} needs scope approval: ghostrecon.py scope add {target}", blocked=True)
+        batch_name = f"{name}_all"
+        if (batch_name in self.usable and self.pending.get(name, 0) >= BATCH_THRESHOLD):
+            raise Rejected(f"use {batch_name}: {self.pending[name]} hosts are still unchecked by {name}")
         if self.root_domain and name in ROOT_ONLY and target != self.root_domain:
             raise Rejected(f"{name} already covers subdomains from the root domain; run it on {self.root_domain}, "
                            f"not {target}")

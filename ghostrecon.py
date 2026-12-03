@@ -16,7 +16,7 @@ import time
 import traceback
 from pathlib import Path
 
-from harness import (brief, cases, ioc_export, overlaps, pivots, planner_context, reasoning, run_delta, stix,
+from harness import (batch, brief, cases, ioc_export, overlaps, pivots, planner_context, reasoning, run_delta, stix,
                      sweep_engine)
 from harness.collectors import (active_probe, github_leaks, github_remote, infra_history, ioc_enrich, kali_runner,
                                 kali_wrappers, tenant_passive)
@@ -63,6 +63,8 @@ QUESTIONS = {
     "infrastructure": "What infrastructure overlaps does the supplied report record?",
     "organization": "What organizational relationships does the supplied report record?",
     "inferred": "What relationship does the analyst propose?",
+    **{f"batch-{tool}": f"Which of the case's unchecked hosts did the {tool} batch check, and with what result?"
+       for tool in ("dnsx", "httpx", "probe")},
 }
 
 
@@ -135,6 +137,15 @@ def register_parser():
     adapter.add_argument("--sources", help="theHarvester source list (default: free sources)")
     adapter.add_argument("--keyword", help="cloud_enum keyword (default: derived from the target)")
     adapter.add_argument("--repo", help="trufflehog local path or https:// Git URL")
+    for name, help_text in (("dnsx-all", "resolve every unchecked host in the case inventory"),
+                            ("httpx-all", "fingerprint every unchecked in-scope host (active)"),
+                            ("probe-all", "probe every unchecked in-scope host (active)")):
+        bulk = commands.add_parser(name, allow_abbrev=False, help=help_text)
+        bulk.add_argument("--root", help="only hosts under this domain (default: hosts matched by the case scope)")
+        bulk.add_argument("--mode", choices=("passive", "active"), default="passive")
+        bulk.add_argument("--force", action="store_true", help="re-check hosts this tool already checked")
+        bulk.add_argument("--max-hosts", type=int, default=100)
+        bulk.add_argument("--builtin", action="store_true", help="use GhostRecon's built-in collector, not the Kali tool")
     auto = commands.add_parser("auto", allow_abbrev=False, help="run an autonomous recon sweep (planner -> workers)")
     auto.add_argument("--seed", help="root asset to map (a domain by default)")
     auto.add_argument("--kind", choices=("domain", "ip", "github_org"), default="domain")
@@ -185,7 +196,8 @@ def register_parser():
     triage.add_argument("--escalate", action="store_true")
     for command in ("collect", "scan-repo", "scan-github", "probe", "run", "report", "export-iocs",
                     "ingest-secrets", "ingest-intel", "infer", "status", "workspace", "layout", "overlaps",
-                    "finding", "triage", "plan", "hash-artifact", "import-stix", "diff", "auto", "ask"):
+                    "finding", "triage", "plan", "hash-artifact", "import-stix", "diff", "auto", "ask",
+                    "dnsx-all", "httpx-all", "probe-all"):
         commands.choices[command].add_argument("--case", dest="case_slug", default=argparse.SUPPRESS)
     return parser
 
@@ -371,6 +383,90 @@ def run(args, db, directory):
         db.planner["reasoning_checkpoint"] = planner_context.counts(db)
     db.save()
     return result
+
+
+BATCH_COMMANDS = {"dnsx-all": "dnsx", "httpx-all": "httpx", "probe-all": "probe"}
+
+
+def record_probe_references(db, edge, facts, observed_id):
+    findings = []
+    for url in active_probe.exposure_references(facts):
+        candidate = db.record("artifacts", {"pivot": edge, "confidence": "inferred",
+                                            "related": observed_id, "relationship": "published_endpoint_reference",
+                                            "facts": {"url_reference": url}})
+        findings.append(db.finding(candidate, "exposed_service"))
+    return findings
+
+
+def run_batch(args, catalog, slug, named, directory, scope_path):
+    """Check every unchecked host in one dispatch. Network work happens before the case lock is taken;
+    each host's evidence is then recorded as its own artifact, plus one batch summary."""
+    tool = BATCH_COMMANDS[args.command]
+    expected = "passive" if tool == "dnsx" else "active"
+    if args.mode != expected:
+        raise ValueError(f"{args.command} requires --mode {expected}")
+    if not 1 <= args.max_hosts <= batch.MAX_HOSTS:
+        raise ValueError(f"--max-hosts must be between 1 and {batch.MAX_HOSTS}")
+    if args.builtin and tool == "probe":
+        raise ValueError("probe-all always uses GhostRecon's built-in probe")
+    scope = Scope(scope_path)
+    root = user_seed("domain", args.root) if args.root else None
+    if root and scope.excluded(root):
+        raise ValueError("Seed is excluded by investigation scope")
+    if root is None and not scope.allow:
+        raise ValueError(f"{args.command} needs --root DOMAIN, or authorized scope rules, to know which hosts "
+                         "belong to this case")
+    hosts, skipped = batch.pending_hosts(Investigation(directory, named=named), scope, tool, root=root,
+                                         force=args.force)
+    hosts = hosts[:args.max_hosts]
+    if not hosts:
+        return {"tool": args.command, "checked": 0, "skipped_already_checked": skipped, "artifacts": [],
+                "findings": [], "message": f"No unchecked hosts for {tool}; pass --force to re-check."}
+    network = Network(scope, expected, rate_limit(directory, jitter=tool != "dnsx"))
+    executable = None if args.builtin or tool == "probe" else kali_runner.locate(tool)
+    if tool == "dnsx":
+        outcomes, runner = batch.run_dnsx(hosts, scope, network, describe_error, executable)
+    elif tool == "httpx":
+        outcomes, runner = batch.run_httpx(hosts, scope, network, describe_error, executable)
+    else:
+        outcomes, runner = batch.run_probe(hosts, scope, network, describe_error)
+
+    with lock(directory):
+        db = Investigation(directory, named=named)
+        collection = run_delta.Collection(db, cases.stamp())
+        db.run_id = collection.id
+        artifacts, findings, succeeded, failed, evidence = [], [], [], [], []
+        for item in outcomes:
+            if item["error"] or not item["observations"]:
+                failed.append({"host": item["host"], "reason": (item["error"] or "no evidence")[:200]})
+                continue
+            edge = pivot(db, "ip" if batch.is_ip(item["host"]) else "domain", item["host"], item["source"],
+                         item["mode"])
+            for facts, sha256, rows, platform in item["observations"]:
+                recorded = observe(db, edge, platform, facts, sha256, rows)
+                artifacts.append(recorded["artifact"])
+                findings.extend(recorded["findings"])
+                evidence.append(sha256)
+                if item["source"] == "probe":
+                    findings.extend(record_probe_references(db, edge, facts, recorded["artifact"]))
+            succeeded.append(item["host"])
+        checked = [item["host"] for item in outcomes]
+        summary_facts = {"tool": tool, "runner": runner, "checked": checked, "succeeded": succeeded,
+                         "failed": failed, "skipped_already_checked": skipped}
+        summary_sha = digest(json.dumps([summary_facts, sorted(evidence)], sort_keys=True).encode("utf-8"))
+        edge = pivot(db, "domain" if root else "case", root or (slug if named else "legacy"), f"batch-{tool}",
+                     expected)
+        summary = observe(db, edge, "ghostrecon-batch", summary_facts, summary_sha)["artifact"]
+        collection.finish(db, cases.stamp(), overlaps.for_case(catalog, slug) if named else [])
+        db.save()
+        if named:
+            catalog.touch(slug)
+    if named:
+        with lock(catalog.state):
+            overlaps.refresh(catalog)
+    return {"tool": args.command, "runner": runner, "summary": summary, "artifacts": [summary, *artifacts],
+            "findings": list(dict.fromkeys(findings)), "checked": len(checked), "succeeded": len(succeeded),
+            "failed": failed, "skipped_already_checked": skipped}
 
 
 def probe_host(args, db, directory):
@@ -759,6 +855,8 @@ def dispatch(args):
             return edit_scope(args, scope_path)
     if args.command == "auto":
         return start_sweep(args, catalog, slug, named, directory, scope_path)
+    if args.command in BATCH_COMMANDS:
+        return run_batch(args, catalog, slug, named, directory, scope_path)
     if args.command == "ask":
         return sweep_engine.ask(directory, args.question, engine=args.engine, describe=describe_error,
                                 invocation_id=args.invocation)

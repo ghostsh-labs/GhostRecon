@@ -114,8 +114,15 @@ def repository_source(repo):
     return ["git", path.as_uri()] if (path / ".git").exists() else ["filesystem", str(path)]
 
 
-def command(name, target, work, *, ports=None, sources=None, keyword=None, repo=None):
-    """Return (argv after the executable, stdin bytes or None)."""
+def authority(host):
+    return f"[{host}]" if ":" in host else host
+
+
+def command(name, target, work, *, ports=None, sources=None, keyword=None, repo=None, targets=None):
+    """Return (argv after the executable, stdin bytes or None). ``targets`` feeds a whole host list
+    to dnsx or httpx in one run (batch mode)."""
+    if targets is not None and (name not in {"dnsx", "httpx"} or not targets):
+        raise ValueError("Batch input applies only to dnsx and httpx, with at least one host")
     if ports is not None and not PORTS.fullmatch(ports):
         raise ValueError("--ports takes nmap port syntax such as 22,80,443 or 1-1024")
     if sources is not None and not SOURCES.fullmatch(sources):
@@ -139,12 +146,14 @@ def command(name, target, work, *, ports=None, sources=None, keyword=None, repo=
     if name == "dnsx":
         resolvers = system_resolvers()
         return ["-silent", "-json", "-a", "-aaaa", "-cname", "-resp", "-rl", "10", "-disable-update-check",
-                *(["-r", ",".join(resolvers)] if resolvers else [])], (target + "\n").encode()
+                *(["-r", ",".join(resolvers)] if resolvers else [])], ("\n".join(targets or [target]) + "\n").encode()
     if name == "httpx":
-        authority = f"[{target}]" if ":" in target else target
         # No redirect following: the evidence must describe the approved host's HTTPS root. -rl 2 matches GHOST.
-        return ["-u", "https://" + authority, "-json", "-silent", "-status-code", "-title", "-tech-detect", "-ip",
-                "-tls-grab", "-no-color", "-disable-update-check", "-timeout", "15", "-rl", "2"], None
+        flags = ["-json", "-silent", "-status-code", "-title", "-tech-detect", "-ip", "-tls-grab", "-no-color",
+                 "-disable-update-check", "-timeout", "15", "-rl", "2"]
+        if targets:
+            return flags, ("\n".join("https://" + authority(host) for host in targets) + "\n").encode()
+        return ["-u", "https://" + authority(target), *flags], None
     if name == "nmap":
         family = ["-6"] if ip(target).version == 6 else []
         selection = ["-p", ports] if ports else ["--top-ports", "1000"]
@@ -225,7 +234,7 @@ def run(name, target, *, executable=None, timeout=None, **options):
     if truncated or timed_out:
         # Drop the incomplete final line so the parser sees whole records only.
         raw = raw[:raw.rfind(b"\n", 0, MAX_OUTPUT) + 1]
-    if name in {"dnsx", "httpx"} and not raw.strip():
+    if name in {"dnsx", "httpx"} and not raw.strip() and not options.get("targets"):
         raise ValueError(f"{name} returned no result for {target}: {diagnostic}")
     meta = {"binary": Path(executable).name, "exit_status": status, "seconds": round(time.monotonic() - started, 1),
             "timed_out": timed_out, "truncated": truncated, "output_bytes": len(raw)}

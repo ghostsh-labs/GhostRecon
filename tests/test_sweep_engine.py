@@ -171,9 +171,9 @@ def test_active_tools_need_active_mode_and_case_scope(case):
     record(case, "ct", "example.test", ["api.example.test", "www.example.test"])
     tools = Tools(case)
     planner = Planner([[{"tool": "probe", "target": "api.example.test"},
-                        {"tool": "dnsx", "target": "www.example.test"}], []])
+                        {"tool": "tenant", "target": "www.example.test"}], []])
     sweep(case, planner, tools, mode="active")
-    assert tools.calls == [("dnsx", "www.example.test")]
+    assert tools.calls == [("tenant", "www.example.test")]
     blocked = [row for row in activity(case) if row["kind"] == "blocked"]
     assert len(blocked) == 1 and "scope add api.example.test" in blocked[0]["summary"]
     assert "probe" in {tool["name"] for tool in planner.planner_payloads()[0]["tools"]}
@@ -320,7 +320,8 @@ def test_prompts_and_tool_registry_stay_recon_only():
     assert "READ-ONLY" in sweep_engine.ASK_SYSTEM
     for forbidden in ("nuclei", "ffuf", "katana", "gitleaks"):
         assert forbidden not in sweep_tools.TOOLS
-    assert {name for name, tool in sweep_tools.TOOLS.items() if tool.tier == "active"} == {"httpx", "probe", "nmap"}
+    assert {name for name, tool in sweep_tools.TOOLS.items() if tool.tier == "active"} == {
+        "httpx", "probe", "nmap", "httpx_all", "probe_all"}
     assert "leaked_credential" not in sweep_engine.EXPOSURE_CATEGORIES
     for text in (planner, sweep_engine.ANALYZER_SYSTEM):
         assert "bug-bounty" not in text.lower() and "proof of concept" not in text.lower()
@@ -331,7 +332,7 @@ def test_passive_planner_payload_lists_only_usable_tools(case):
     sweep(case, planner, Tools(case))
     payload = planner.planner_payloads()[0]
     names = {tool["name"] for tool in payload["tools"]}
-    assert names == {"ct", "archive", "tenant", "ioc", "scan-github", "dnsx"}
+    assert names == {"ct", "archive", "tenant", "ioc", "scan-github", "dnsx", "dnsx_all"}
     assert payload["unavailable_tools"]["nmap"] == "active tools need --mode active"
     assert payload["unavailable_tools"]["pdns"] == "set OTX_API_KEY"
     assert payload["authorized_scope"]["excluded"] == ["excluded.example.test"]
