@@ -99,11 +99,17 @@ def _in(spans, position):
     return any(start <= position < end for start, end in spans)
 
 
-def detect(text):
+def detect(text, *, code=False):
     """Yield (kind, value). credential_assignment matches inside SVG/CSS/data-URI regions, and
-    numeric/placeholder/low-entropy values, are dropped; precise patterns are unaffected."""
+    numeric/placeholder/low-entropy values, are dropped; precise patterns are unaffected.
+
+    code=True suppresses the generic credential_assignment rule entirely: in minified JavaScript
+    its key=value shape matches minifier syntax (catch(e){}, {maxAge:...}) far more often than a
+    real secret, so only the precise typed patterns (API keys, tokens, JWTs) are kept there."""
     noise = None
     for kind, pattern in PATTERNS.items():
+        if code and kind == "credential_assignment":
+            continue
         for match in pattern.finditer(text):
             value = match[1] if match.lastindex else match[0]
             if kind == "credential_assignment":

@@ -44,6 +44,16 @@ def test_precise_patterns_still_scan_noise_regions_and_scrub_is_unchanged():
     assert "changeme" not in scrub('password = "changeme"')
 
 
+def test_code_mode_drops_generic_assignments_but_keeps_typed_secrets():
+    # A minified bundle: the generic apiKey= shape is caught normally; AIza is a real typed key.
+    google = "AIza" + "C" * 35
+    bundle = f'e}}))}}catch(e){{}};const apiKey="{REAL}";g="{google}";'
+    assert ("credential_assignment", REAL) in list(detect(bundle))        # caught in normal text mode
+    kinds = {kind for kind, _ in detect(bundle, code=True)}
+    assert "credential_assignment" not in kinds                           # suppressed as code
+    assert ("service_token", google) in list(detect(bundle, code=True))   # typed AIza key still found
+
+
 @pytest.mark.parametrize(("value", "window", "expected"), [
     ("AIza" + "B" * 35, "", "public_client_key"),
     ("pk_live_" + "a1B2c3D4e5F6g7", "", "public_client_key"),

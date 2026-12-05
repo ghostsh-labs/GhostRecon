@@ -229,15 +229,18 @@ def collect(network, host):
             continue
         status, headers, body = exchange
         content_type = next((value for key, value in headers if key.lower() == "content-type"), "")
+        media = content_type.split(";")[0].strip().lower()
+        is_code = JS_ASSET.search(urlsplit(path).path) is not None or "javascript" in media or "ecmascript" in media
         names, urls = javascript_references(network, host, body.decode("utf-8", errors="replace"))
         facts = {"host": host, "address": str(address), "http_status": status, "script_path": path,
-                 "content_type": content_type.split(";")[0].strip()[:100]}
+                 "content_type": media[:100]}
         if names:
             facts["hostnames"] = names
         if urls:
             facts["url_references"] = urls
-        # observation() scans the full bundle for secrets and classifies them before anything hits disk.
-        yield observation(host, exchange, facts)
+        # observation(code=True) scans the bundle with the typed secret patterns only: the generic
+        # key=value rule matches minifier syntax far more than real secrets in minified JavaScript.
+        yield observation(host, exchange, facts, code=is_code)
 
 
 def exposure_references(facts):

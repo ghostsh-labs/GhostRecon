@@ -320,11 +320,11 @@ def json_response(exchange, host=""):
     return json.loads(body)
 
 
-def observation(platform, exchange, facts):
+def observation(platform, exchange, facts, *, code=False):
     status, headers, body = exchange
     evidence = json.dumps([status, headers], ensure_ascii=True).encode("ascii") + b"\n" + body
     text = body.decode("utf-8", errors="replace")
-    secrets = list(detect(text))
+    secrets = list(detect(text, code=code))
     for key, value in headers:
         if key.lower() == "set-cookie":
             cookie = value.partition(";")[0].partition("=")[2]
