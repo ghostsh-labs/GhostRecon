@@ -16,6 +16,12 @@ METADATA = ("/robots.txt", "/sitemap.xml", "/.well-known/security.txt")
 REVIEW = {"admin", "administrator", "debug", "swagger", "swagger-ui", "swagger.json", "openapi", "openapi.json"}
 INTEREST = REVIEW | {"api", "stage", "staging"}
 SAFE_PATH = re.compile(r"/[A-Za-z0-9_./-]{0,240}")
+# A script src may carry a cache-busting query (main.9f3a.js?v=2); keep it when fetching the asset.
+SAFE_TARGET = re.compile(r"/[A-Za-z0-9_./~%-]{0,240}(?:\?[A-Za-z0-9_.~%=&/-]{0,240})?")
+JS_ASSET = re.compile(r"\.m?js($|\?)")
+# Absolute https endpoints embedded in a bundle (API bases, callback URLs).
+JS_URL = re.compile(r"https://[A-Za-z0-9.-]{1,253}(?:/[A-Za-z0-9_./~%-]{0,240})?")
+MAX_SCRIPTS = 10
 
 
 class Title(HTMLParser):
@@ -37,6 +43,20 @@ class Title(HTMLParser):
     def handle_data(self, data):
         if self.open:
             self.text.append(data)
+
+
+class ScriptSources(HTMLParser):
+    """Collect every <script src="..."> reference from a page."""
+
+    def __init__(self):
+        super().__init__()
+        self.sources = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "script":
+            for key, value in attrs:
+                if key == "src" and value and len(self.sources) < 200:
+                    self.sources.append(value)
 
 
 def metadata_values(path, text):
@@ -82,6 +102,61 @@ def references(network, host, path, body):
     return sorted(names)[:100], sorted(urls)[:100]
 
 
+def script_targets(network, host, address, body):
+    """Script URLs worth scanning: same-origin .js paths to fetch, plus in-scope
+    cross-origin bundle hosts to flag as leads (never fetched from inside this probe)."""
+    origin = f"https://[{host}]" if ":" in host else f"https://{host}"
+    parser = ScriptSources()
+    try:
+        parser.feed(body.decode("utf-8", errors="replace"))
+    except Exception:
+        return [], []
+    paths, names, seen = [], set(), set()
+    for value in parser.sources:
+        if not value or any(ord(char) < 32 for char in value) or "\\" in value:
+            continue
+        try:
+            url = urlsplit(urljoin(origin, value))
+            name = endpoint(url.hostname or "")
+            port = url.port
+        except ValueError:
+            continue
+        if (url.scheme != "https" or url.username is not None or url.password is not None
+                or port not in (None, 443) or not network.scope.includes(name) or network.scope.excluded(name)):
+            continue
+        if name != host:
+            names.add(name)
+            continue
+        target = url.path + (f"?{url.query}" if url.query else "")
+        if not JS_ASSET.search(url.path) or not SAFE_TARGET.fullmatch(target) or url.fragment:
+            continue
+        if target not in seen:
+            seen.add(target)
+            paths.append(target)
+    return paths[:MAX_SCRIPTS], sorted(names)[:100]
+
+
+def javascript_references(network, host, text):
+    """Absolute https endpoints embedded in a bundle: new in-scope hosts, and API-ish URLs."""
+    names, urls = set(), set()
+    for raw in set(JS_URL.findall(text)):
+        try:
+            url = urlsplit(raw)
+            name = endpoint(url.hostname or "")
+            port = url.port
+        except ValueError:
+            continue
+        if port not in (None, 443) or not network.scope.includes(name) or network.scope.excluded(name):
+            continue
+        if name != host:
+            names.add(name)
+        if not SAFE_PATH.fullmatch(url.path) or not INTEREST.intersection(url.path.lower().split("/")):
+            continue
+        authority = f"[{name}]" if ":" in name else name
+        urls.add(f"https://{authority}{url.path}")
+    return sorted(names)[:100], sorted(urls)[:100]
+
+
 def tls_observation(network, host, address):
     cert, der, version = network.tls_certificate(host, address)
     sans = []
@@ -111,6 +186,7 @@ def collect(network, host):
     if not address.is_global:
         raise ValueError("Probe requires a public destination IP")
     yield tls_observation(network, host, address)
+    script_paths = []
     for path in ("/", *METADATA, "/favicon.ico"):
         network.scope.require_address(host, address)
         exchange = network.request(host, address, "GET", path)
@@ -128,6 +204,9 @@ def collect(network, host):
                 linked = github_orgs(text)
                 if linked:
                     facts["github_orgs"] = linked
+                script_paths, script_hosts = script_targets(network, host, address, body)
+                if script_hosts:
+                    facts["hostnames"] = sorted(set(facts.get("hostnames", [])) | set(script_hosts))[:100]
         elif path == "/favicon.ico":
             image = any(key.lower() == "content-type" and value.lower().startswith("image/") for key, value in headers)
             icon_format = body.startswith((b"\x00\x00\x01\x00", b"\x89PNG\r\n\x1a\n"))
@@ -141,8 +220,26 @@ def collect(network, host):
         if "headers" in masked:
             masked["headers"] = {key: value[:200] for key, value in masked["headers"].items()}
         yield masked, digest_value, rows, source
+    for path in script_paths:
+        network.scope.require_address(host, address)
+        try:
+            exchange = network.request(host, address, "GET", path)
+        except ValueError:
+            # Oversize bundle or transport error on one asset never aborts the probe.
+            continue
+        status, headers, body = exchange
+        content_type = next((value for key, value in headers if key.lower() == "content-type"), "")
+        names, urls = javascript_references(network, host, body.decode("utf-8", errors="replace"))
+        facts = {"host": host, "address": str(address), "http_status": status, "script_path": path,
+                 "content_type": content_type.split(";")[0].strip()[:100]}
+        if names:
+            facts["hostnames"] = names
+        if urls:
+            facts["url_references"] = urls
+        # observation() scans the full bundle for secrets and classifies them before anything hits disk.
+        yield observation(host, exchange, facts)
 
 
 def exposure_references(facts):
     return [url for url in facts.get("url_references", [])
-            if "[redacted]" not in url and REVIEW.intersection(urlsplit(url).path.lower().split("/"))]
+            if "[redacted]" not in url and INTEREST.intersection(urlsplit(url).path.lower().split("/"))]

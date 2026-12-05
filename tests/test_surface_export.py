@@ -152,14 +152,103 @@ def test_probe_projects_only_scoped_references_and_masks_evidence(case, monkeypa
     assert observations[3]["facts"]["url_references"] == ["https://stage.example.test/api"]
     assert all(item["confidence"] == "confirmed" for item in observations)
     candidates = [item for item in db.findings["findings"].values() if item["category"] == "exposed_service"]
-    assert len(candidates) == 1 and candidates[0]["status"] == "unverified"
-    assert db.planner["artifacts"][candidates[0]["artifact"]]["confidence"] == "inferred"
+    # /admin (robots) and the in-scope /api (sitemap) both become endpoint leads; outside.test/swagger stays dropped.
+    references = sorted(db.planner["artifacts"][item["artifact"]]["facts"]["url_reference"] for item in candidates)
+    assert references == ["https://stage.example.test/api", "https://www.example.test/admin"]
+    assert all(item["status"] == "unverified" for item in candidates)
+    assert all(db.planner["artifacts"][item["artifact"]]["confidence"] == "inferred" for item in candidates)
     assert "fixture-unmasked-secret" not in (case / "planner.json").read_text()
     assert run(case, "export-iocs", "--format", "json") == 0
     rows = json.loads(capsys.readouterr().out)
     assert any(row["indicator_type"] == "exposure" and row["confidence_state"] == "unverified"
                and row["indicator_value"].endswith("/admin") for row in rows)
     assert not any(row["indicator_type"] == "url" and row["indicator_value"].endswith("/admin") for row in rows)
+
+
+def test_probe_scans_same_origin_bundles_for_secrets_and_endpoints(case, monkeypatch, capsys):
+    leaked = "ghp_" + "b" * 25
+    home = (b'<title>App</title>'
+            b'<script src="/static/app.js"></script>'
+            b'<script src="https://cdn.example.test/vendor.js"></script>'
+            b'<script src="https://evil.test/track.js"></script>')
+    bundle = (b'const token="' + leaked.encode() + b'";'
+              b'fetch("https://api.example.test/api/v1/users");'
+              b'const home="https://www.example.test/api/health";')
+    spki = bytes.fromhex("30063000030200aa")
+    tbs = bytes.fromhex("020101") + bytes.fromhex("3000") * 4 + spki
+    structure = bytes((0x30, len(tbs))) + tbs + bytes.fromhex("3000030200aa")
+    cert = bytes((0x30, len(structure))) + structure
+    calls = []
+
+    class Socket:
+        def getpeercert(self, *, binary_form=False):
+            if binary_form:
+                return cert
+            return {"subjectAltName": [("DNS", "www.example.test")],
+                    "subject": ((("commonName", "www.example.test"),),),
+                    "issuer": ((("commonName", "Sample CA"),),), "notAfter": "Sep 27 00:00:00 2027 GMT"}
+
+        def version(self):
+            return "TLSv1.3"
+
+    class HTTPS:
+        def __init__(self, host, address):
+            assert host == "www.example.test" and str(address) == "1.1.1.1"
+            self.sock = Socket()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def connect(self):
+            calls.append("TLS")
+
+    def request(self, host, address, method, path):
+        assert method == "GET"
+        if host == "dns.google":
+            return exchange({"Status": 0, "Answer": [{"type": 1, "name": "www.example.test.", "data": "1.1.1.1"}]})
+        assert host == "www.example.test"  # cross-origin bundles are never fetched from inside the probe
+        calls.append(path)
+        return {
+            "/": (200, [("Content-Type", "text/html")], home),
+            "/static/app.js": (200, [("Content-Type", "application/javascript")], bundle),
+            "/robots.txt": (200, [], b""),
+            "/sitemap.xml": (200, [], b""),
+            "/.well-known/security.txt": (404, [], b""),
+            "/favicon.ico": (404, [], b""),
+        }[path]
+
+    monkeypatch.setattr(recon, "PinnedHTTPS", HTTPS)
+    monkeypatch.setattr(recon.Network, "request", request)
+    assert run(case, "probe", "--target", "www.example.test", "--mode", "active") == 0
+    capsys.readouterr()
+    db = Investigation(case)
+
+    # The same-origin bundle is fetched; cross-origin bundles only ever appear as leads.
+    assert "/static/app.js" in calls
+    assert not any("vendor.js" in path or "track.js" in path for path in calls)
+
+    text = (case / "planner.json").read_text()
+    assert leaked not in text          # the secret is masked before it touches disk
+    assert "evil.test" not in text     # the out-of-scope bundle host is dropped entirely
+
+    facts = [artifact.get("facts") for artifact in db.planner["artifacts"].values()]
+    hostnames = {name for item in facts if isinstance(item, dict) for name in item.get("hostnames", [])}
+    references = {url for item in facts if isinstance(item, dict) for url in item.get("url_references", [])}
+    # cross-origin bundle host and the API host embedded in the bundle both become in-scope leads.
+    assert "cdn.example.test" in hostnames
+    assert "api.example.test" in hostnames
+    assert "https://api.example.test/api/v1/users" in references
+
+    # The GitHub token baked into the bundle is detected and raised as a credential finding.
+    credentials = [item for item in db.findings["findings"].values() if item["category"] == "leaked_credential"]
+    assert credentials and all(item["status"] in {"unverified", "confirmed_exposure"} for item in credentials)
+    # The API URL from the bundle becomes an endpoint lead the planner can verify.
+    endpoints = [item for item in db.findings["findings"].values() if item["category"] == "exposed_service"]
+    assert any(db.planner["artifacts"][item["artifact"]]["facts"]["url_reference"]
+               == "https://api.example.test/api/v1/users" for item in endpoints)
 
 
 def test_github_inventory_projects_public_metadata_and_respects_backoff(case, monkeypatch, capsys):
