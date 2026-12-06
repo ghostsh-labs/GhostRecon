@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS sweep_runs (
     pid INTEGER NOT NULL DEFAULT 0
 );
 
--- Append-only activity stream. worker: system | planner | worker | analyzer.
+-- Append-only activity stream. worker: system | planner | worker | analyzer | reviewer.
 -- kind: round | intent | tool | evidence | blocked | warning | error | analysis | text | stop.
 CREATE TABLE IF NOT EXISTS sweep_activity (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -59,11 +59,12 @@ CREATE TABLE IF NOT EXISTS sweep_tool_runs (
 CREATE INDEX IF NOT EXISTS sweep_tool_runs_key ON sweep_tool_runs(tool, target, status);
 
 -- Engine transcripts: the exact text sent to the CLI and its reply, credential-masked.
+-- Changing this table needs a matching step in SweepStore.migrate (stores created earlier keep the old CHECK).
 CREATE TABLE IF NOT EXISTS invocation_records (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id INTEGER REFERENCES sweep_runs(id),
     round INTEGER NOT NULL DEFAULT 0,
-    role TEXT NOT NULL CHECK (role IN ('planner', 'analyzer', 'ask')),
+    role TEXT NOT NULL CHECK (role IN ('planner', 'analyzer', 'reviewer', 'ask')),
     engine TEXT NOT NULL,
     prompt_text TEXT NOT NULL,
     response_text TEXT NOT NULL DEFAULT '',

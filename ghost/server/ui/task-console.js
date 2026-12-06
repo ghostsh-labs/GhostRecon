@@ -8,7 +8,7 @@ const SECTIONS = [
   ["high", "High", true],
   ["medium", "Medium", true],
   ["low", "Low", true],
-  ["lead", "To check: analyst hypotheses no evidence confirms yet", false],
+  ["lead", "To check: hypotheses that neither the evidence nor the reviewer confirmed", false],
   ["info", "Informational: normal server behaviour and unchecked references", false],
   ["closed", "Closed: remediated or false positive", false],
 ];
@@ -16,6 +16,8 @@ const BADGE = {high: "HIGH", medium: "MED", low: "LOW", lead: "CHECK", info: "IN
 const CATEGORY = {leaked_credential: "Leaked credential", exposed_service: "Exposed service",
   dangling_dns: "Dangling DNS (possible takeover)", exposed_storage: "Exposed storage", shadow_it: "Shadow IT",
   infrastructure_link: "Infrastructure link", weak_email_posture: "Weak email posture"};
+const IMPACT = {data: "exposes data", control: "gives control of a resource", information: "reveals information only",
+  none: "shows no exposure"};
 const WEB_HOSTS = 12;
 
 const words = value => String(value ?? "").replaceAll("_", " ");
@@ -51,7 +53,21 @@ function describe(finding, artifact, seed) {
       page && "“" + page + "”", facts.auth_wall ? "behind an auth wall" : ""].filter(Boolean).join(" · ");
   // An exposure means content was served; one confirmed on an error page predates the 2xx gate and needs a look.
   const doubtful = finding.status === "confirmed_exposure" && status !== null && (status < 200 || status >= 300);
-  return {title, detail, doubtful};
+  return {title, detail, doubtful, review: reviewed(finding)};
+}
+
+// The skeptical second pass, in one line: what it decided, what an outsider gets and needs, and why.
+function reviewed(finding) {
+  const review = finding.review;
+  if (!review || typeof review !== "object") return "";
+  const reason = typeof review.reason === "string" && review.reason ? ". " + review.reason : "";
+  if (review.by === "evidence gate") return "Evidence check declined it" + reason;
+  if (finding.status !== "confirmed_exposure" || review.verdict !== "confirmed") {
+    return "Reviewer kept it as a lead (" + words(review.verdict) + ")" + reason;
+  }
+  const needs = Array.isArray(review.preconditions) && review.preconditions.length
+    ? "needs " + review.preconditions.join("; ") : "no preconditions";
+  return "Reviewer confirmed: " + (IMPACT[review.impact] || words(review.impact)) + ", " + needs + reason;
 }
 
 function collect(state) {
@@ -140,6 +156,11 @@ function row(entry, show, post, refresh, report) {
     const detail = node("p", entry.detail);
     detail.className = "finding-detail";
     article.append(detail);
+  }
+  if (entry.review) {
+    const review = node("p", entry.review);
+    review.className = "finding-review";
+    article.append(review);
   }
   if (entry.doubtful) {
     const warning = node("p", "Confirmed on a non-2xx response, so nothing was actually served: likely a false " +
@@ -250,12 +271,13 @@ function markdown(caseName, found, assets, entries) {
     for (const entry of rows) {
       lines.push("- **" + clean(entry.title) + "**: " + clean(entry.asset) + " (" + clean(words(entry.finding.status)) +
         ")" + (entry.detail ? ". " + clean(entry.detail) : "") +
+        (entry.review ? ". " + clean(entry.review) : "") +
         (entry.doubtful ? ". Likely false positive: confirmed on a non-2xx response" : "") +
         (entry.artifact?.sha256_of_evidence ? " sha256:" + entry.artifact.sha256_of_evidence : ""));
     }
     lines.push("");
   }
-  if (found.lead) lines.push(found.lead + " analyst hypotheses are still unconfirmed and not listed.", "");
+  if (found.lead) lines.push(found.lead + " hypotheses are still unconfirmed and not listed.", "");
   return lines.join("\n");
 }
 

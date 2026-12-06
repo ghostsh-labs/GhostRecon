@@ -71,13 +71,17 @@ function addressesIn(facts) {
 
 // How much a finding matters on the map. Only evidence colours an asset: normal server behaviour (session cookies)
 // and unchecked page references are informational, and an analyst hypothesis on an inferred record that nothing
-// has confirmed yet is a lead to check. A leaked private credential or DNS-confirmed dangling record is high.
+// has confirmed yet is a lead to check, as is anything the reviewer turned down. A reviewed exposure takes the
+// severity worked out from its impact and preconditions; otherwise the category decides, so a leaked private
+// credential or DNS-confirmed dangling record is high.
 export function findingTier(finding, artifact) {
   if (["false_positive", "remediated"].includes(finding.status)) return "";
   if (artifact?.relationship === "published_endpoint_reference" || artifact?.secret_type === "session_cookie") {
     return "info";
   }
-  if (artifact?.confidence !== "confirmed" && finding.status !== "confirmed_exposure") return "lead";
+  const confirmed = finding.status === "confirmed_exposure";
+  if (!confirmed && (finding.review || artifact?.confidence !== "confirmed")) return "lead";
+  if (confirmed && RISKS.includes(finding.severity)) return finding.severity;
   switch (finding.category) {
     case "dangling_dns":
     case "exposed_storage":

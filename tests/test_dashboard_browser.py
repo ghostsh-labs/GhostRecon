@@ -22,14 +22,18 @@ def test_case_canvas_drag_reload_and_overlap_panel(tmp_path):
                         "--platform", "licensed_feed", "--locator", "fixture", "--source", "infrastructure"],
                        input=b'{"indicators":[{"kind":"domain","value":"cdn.example.test"}]}',
                        check=True, capture_output=True)
-    # One exposure on the client case's recorded observation, for the findings panel.
+    # One reviewed exposure on the client case's recorded observation, for the findings panel. The reviewer rated
+    # it low (information only), which must win over the category's default of medium.
     from harness.state import Investigation, lock
     from harness.sweep_store import SweepStore
 
     with lock(state / "cases" / "client"):
         db = Investigation(state / "cases" / "client", named=True)
         observed = next(uid for uid, row in db.planner["artifacts"].items() if row["confidence"] == "confirmed")
-        db.finding(observed, "exposed_service")
+        db.findings["findings"][db.finding(observed, "exposed_service")].update(
+            status="confirmed_exposure", severity="low",
+            review={"verdict": "confirmed", "impact": "information", "preconditions": ["knowing the hostname"],
+                    "reason": "the banner is public", "severity": "low", "by": "reviewer"})
         db.save()
     # A finished sweep, written by the Python store, for the Go dashboard to read back.
 
@@ -214,15 +218,18 @@ def test_case_canvas_drag_reload_and_overlap_panel(tmp_path):
                 page.keyboard.press("Escape")
                 assert not page.locator("#canvas-workspace").evaluate("(workspace) => workspace.classList.contains('is-expanded')")
                 # The findings panel summarizes the case: ranked rows, a jump to the map, and triage in place.
-                playwright.expect(page.locator("#findings-summary")).to_have_text("1 medium across 1 asset")
+                playwright.expect(page.locator("#findings-summary")).to_have_text("1 low across 1 asset")
                 row = page.locator("#findings-panel .finding-row")
                 assert row.count() == 1 and row.locator(".finding-head strong").inner_text() == "Exposed service"
-                assert row.locator(".finding-meta").inner_text() == "example.test · unverified · evidence recorded"
+                assert row.locator(".finding-meta").inner_text() == "example.test · confirmed exposure · evidence recorded"
+                assert row.locator(".finding-review").inner_text() == (
+                    "Reviewer confirmed: reveals information only, needs knowing the hostname. the banner is public")
                 row.get_by_role("button", name="Show on map").click()
-                playwright.expect(page.locator("#inspector")).to_contain_text("EXPOSURE · unverified")
+                playwright.expect(page.locator("#inspector")).to_contain_text("EXPOSURE · confirmed exposure")
                 assert page.locator('[data-kind="EXPOSURE"]').is_visible()
                 page.get_by_role("button", name="Copy summary").click()
-                assert "Exposed service" in page.evaluate("navigator.clipboard.readText()")
+                copied = page.evaluate("navigator.clipboard.readText()")
+                assert "Exposed service" in copied and "Reviewer confirmed" in copied
                 row.locator(".finding-triage summary").click()
                 row.get_by_label("Exposure status").select_option("false_positive")
                 row.get_by_role("button", name="Save triage").click()

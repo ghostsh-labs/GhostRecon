@@ -413,6 +413,11 @@ def test_analyst_confirmation_requires_a_verbatim_excerpt_from_stored_evidence(c
         return {"artifact": record(case, "exposures", "www.example.test", facts)}
 
     def engine(name, payload):
+        if payload["instructions"].startswith("You are the REVIEWER"):
+            (candidate,) = payload["candidates"]  # the made-up excerpt never reaches the reviewer
+            assert candidate["category"] == "exposed_service" and "swagger" in candidate["evidence"]
+            return json.dumps({"reviews": [{"id": candidate["id"], "verdict": "confirmed", "impact": "information",
+                                            "preconditions": [], "reason": "the schema is served publicly"}]})
         if payload["instructions"].startswith("You are the ANALYST"):
             item = payload["artifacts"][0]
             assert item["artifact_sha256"] and '\\"swagger\\"' in item["content"]
@@ -437,7 +442,8 @@ def test_analyst_confirmation_requires_a_verbatim_excerpt_from_stored_evidence(c
     db = Investigation(case)
     findings = {row["category"]: row for row in db.findings["findings"].values()}
     assert findings["exposed_service"]["status"] == "confirmed_exposure"
-    assert findings["exposed_service"]["history"][-1]["by"] == "analyst (excerpt verified)"
+    assert findings["exposed_service"]["history"][-1]["by"] == "analyst (excerpt verified), reviewer agreed"
+    assert findings["exposed_service"]["severity"] == "low"  # information only, whatever the category
     assert db.planner["artifacts"][findings["exposed_service"]["artifact"]]["confidence"] == "confirmed"
     assert findings["shadow_it"]["status"] == "unverified"
     assert db.planner["artifacts"][findings["shadow_it"]["artifact"]]["confidence"] == "inferred"

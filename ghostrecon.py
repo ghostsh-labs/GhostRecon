@@ -187,6 +187,10 @@ def register_parser():
     ask_parser.add_argument("--question", required=True)
     ask_parser.add_argument("--invocation", type=int, help="limit the context to one transcript")
     ask_parser.add_argument("--engine", choices=("claude", "codex"), default="claude")
+    review_parser = commands.add_parser(
+        "review", allow_abbrev=False,
+        help="send exposures the analyst confirmed to the skeptical reviewer (unreviewed ones only)")
+    review_parser.add_argument("--engine", choices=("claude", "codex"), default="claude")
     scope_parser = commands.add_parser("scope", allow_abbrev=False, help="show or edit the active collection scope")
     scope_actions = scope_parser.add_subparsers(dest="scope_command", required=True)
     for name in ("show", "add", "remove"):
@@ -220,7 +224,7 @@ def register_parser():
     triage.add_argument("--escalate", action="store_true")
     for command in ("collect", "scan-repo", "scan-github", "probe", "run", "report", "export-iocs",
                     "ingest-secrets", "ingest-intel", "infer", "status", "workspace", "layout", "overlaps",
-                    "finding", "triage", "plan", "hash-artifact", "import-stix", "diff", "auto", "ask",
+                    "finding", "triage", "plan", "hash-artifact", "import-stix", "diff", "auto", "ask", "review",
                     "dnsx-all", "httpx-all", "probe-all", "verify", "exposures", "origin", "github-pivot",
                     "takeover"):
         commands.choices[command].add_argument("--case", dest="case_slug", default=argparse.SUPPRESS)
@@ -1131,6 +1135,8 @@ def dispatch(args):
     if args.command == "ask":
         return sweep_engine.ask(directory, args.question, engine=args.engine, describe=describe_error,
                                 invocation_id=args.invocation)
+    if args.command == "review":
+        return sweep_engine.review_confirmed(directory, named=named, engine=args.engine, describe=describe_error)
     if args.command == "collect":
         args.tool_run = prepare_tool_run(args, scope_path, directory)
     if args.command in READ_ONLY:

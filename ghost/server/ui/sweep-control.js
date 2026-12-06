@@ -124,7 +124,7 @@ export function bindSweep({form, status, feed, transcripts, inspector, askForm, 
       clearTimeout(refreshTimer);
       refreshTimer = setTimeout(changed, 1500);
     }
-    if (row.worker === "planner" || row.worker === "analyzer") {
+    if (["planner", "analyzer", "reviewer"].includes(row.worker)) {
       clearTimeout(transcriptTimer);
       transcriptTimer = setTimeout(loadTranscripts, 1000);
     }

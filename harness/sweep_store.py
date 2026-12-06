@@ -36,6 +36,34 @@ class SweepStore:
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA busy_timeout=10000")
             self.db.executescript(SCHEMA.read_text(encoding="utf-8"))
+            self.migrate()
+
+    def migrate(self):
+        """Bring a store created by an older GhostRecon up to the current schema, keeping every row.
+
+        SQLite cannot change a CHECK constraint in place, so the transcript table is rebuilt in one transaction
+        when its role list predates the reviewer."""
+        query = "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'invocation_records'"
+        if "'reviewer'" in self.db.execute(query).fetchone()[0]:
+            return
+        current = SCHEMA.read_text(encoding="utf-8")
+        create = current[current.index("CREATE TABLE IF NOT EXISTS invocation_records"):]
+        create = create[:create.index(");") + 1]
+        columns = "id, run_id, round, role, engine, prompt_text, response_text, error_text, started_at, finished_at"
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            if "'reviewer'" not in self.db.execute(query).fetchone()[0]:  # another process may have just done it
+                for statement in ("ALTER TABLE invocation_records RENAME TO invocation_records_before_reviewer",
+                                  create,
+                                  f"INSERT INTO invocation_records ({columns}) SELECT {columns} "
+                                  "FROM invocation_records_before_reviewer",
+                                  "DROP TABLE invocation_records_before_reviewer",
+                                  "CREATE INDEX IF NOT EXISTS invocation_records_run ON invocation_records(run_id, id)"):
+                    self.db.execute(statement)
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
 
     def close(self):
         with self.lock:
