@@ -33,7 +33,7 @@ MAX_BYTES = 1024 * 1024
 TIMEOUT = 8
 # Measured: the Wayback CDX index takes 10-50 s before its first byte (51 s on 2026-12-06 for a
 # 754-capture domain), and crt.sh slows down sharply for large domains. Target hosts keep the short default.
-SLOW_PROVIDERS = {ct_passive.HOST: 30, "web.archive.org": 60, "otx.alienvault.com": 20}
+SLOW_PROVIDERS = {ct_passive.HOST: 30, "web.archive.org": 60, "otx.alienvault.com": 20, "services.nvd.nist.gov": 30}
 RETRY_STATUS = {429, 500, 502, 503, 504}
 RETRY_DELAYS = (2, 5)
 RETRY_AFTER_CAP = 15
@@ -92,7 +92,7 @@ class Network:
                 "api.github.com": "github.com", "internetdb.shodan.io": "shodan.io",
                 "login.microsoftonline.com": "microsoftonline.com",
                 "otx.alienvault.com": "alienvault.com", "search.censys.io": "censys.io",
-                "api.certspotter.com": "certspotter.com"}.get(host, host)
+                "api.certspotter.com": "certspotter.com", "services.nvd.nist.gov": "nist.gov"}.get(host, host)
         if (subject == zone or subject.endswith("." + zone) or self.scope.includes(host)
                 or self.scope.excluded(host)):
             raise ValueError("OSINT provider overlaps investigation scope")
@@ -118,6 +118,9 @@ class Network:
             elif (host == "search.censys.io" and path.startswith("/api/v2/hosts/search?")
                   and re.fullmatch(r"Basic [A-Za-z0-9+/]+={0,2}", provider_credential)):
                 headers["Authorization"] = provider_credential
+            elif (host == "services.nvd.nist.gov" and path.startswith("/rest/json/cves/2.0?")
+                  and re.fullmatch(r"[A-Za-z0-9-]{16,64}", provider_credential)):
+                headers["apiKey"] = provider_credential
             else:
                 raise ValueError("Credentials are restricted to fixed provider endpoints")
         self.mark_request()

@@ -436,7 +436,7 @@ def test_passive_planner_payload_lists_only_usable_tools(case):
     payload = planner.planner_payloads()[0]
     names = {tool["name"] for tool in payload["tools"]}
     assert names == {"ct", "archive", "tenant", "ioc", "scan-github", "dnsx", "dnsx_all", "github_pivot",
-                     "takeover", "netblocks", "dns_records"}
+                     "takeover", "netblocks", "dns_records", "vulns"}
     assert payload["unavailable_tools"]["nmap"] == "active tools need --mode active"
     assert payload["unavailable_tools"]["pdns"] == "set OTX_API_KEY"
     assert payload["authorized_scope"]["excluded"] == ["excluded.example.test"]

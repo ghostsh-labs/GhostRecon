@@ -9,6 +9,7 @@ from xml.etree import ElementTree
 
 from . import kali_imports
 from .kali_imports import record_stream
+from .. import vulns
 from ..pivots import pivot_value
 from ..recon import clean_domain, clean_facts, dns_facts, json_response, observation
 from ..scope import domain, endpoint, ip
@@ -98,10 +99,18 @@ def reviewed_ports(target, text):
             continue
         number = int(node.attrib["portid"])
         service = node.find("service")
-        name = service.get("name", "") if service is not None else ""
+        attributes = service.attrib if service is not None else {}
+        name = attributes.get("name", "")
         if 1 <= number <= 65535:
-            ports[(node.attrib["protocol"], number)] = name if re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name) else ""
-    return {"ip": target, "services": [{"protocol": proto, "port": port, "service": ports[proto, port]}
+            row = {"service": name if re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name) else ""}
+            # -sV product and version ("OpenSSH" "8.2p1 Ubuntu 4ubuntu0.5") feed the known-vulnerability lookup.
+            # Banner text is the target's own words, so only a known product name and a parsed version are kept.
+            product, version = attributes.get("product", ""), attributes.get("version", "")
+            if product.lower() in vulns.PRODUCTS and vulns.version_of(product.lower(), version):
+                row.update(product=product.lower(), version=vulns.version_of(product.lower(), version),
+                           distribution_package=bool(vulns.DISTRIBUTION.search(version)))
+            ports[(node.attrib["protocol"], number)] = row
+    return {"ip": target, "services": [{"protocol": proto, "port": port, **ports[proto, port]}
                                        for proto, port in sorted(ports)[:100]]}
 
 

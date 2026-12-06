@@ -14,6 +14,7 @@ import re
 import secrets as random_tokens
 from urllib.parse import urlsplit
 
+from . import web_posture
 from .collectors.active_probe import Title
 from .pivots import certificate_pivots
 from .recon import clean_facts, observation
@@ -130,6 +131,7 @@ def verify(network, url):
                         if key.lower() in {"server", "x-powered-by", "content-security-policy",
                                            "strict-transport-security", "x-frame-options", "access-control-allow-origin"}}
     facts["body_snippet"] = snippet(text)
+    web_posture.annotate(facts, status, headers, body)
     return observation(host, exchange, facts)
 
 
@@ -144,9 +146,15 @@ def exposures(network, host):
     """Check the fixed exposure paths on one host. Returns (observations, summary facts)."""
     host = endpoint(host)
     probe_path = f"/ghostrecon-{random_tokens.token_hex(8)}-not-found"
-    address, (status, headers, body) = guarded_get(network, host, probe_path)
+    address, exchange = guarded_get(network, host, probe_path)
+    status, headers, body = exchange
     baseline = (status, header(headers, "content-type").split(";")[0].strip().lower(), len(body))
     found, checked = [], []
+    # Debug pages usually show on error responses, which the path checks below skip. The not-found page and the
+    # first error page that shows one are recorded; one record per run is enough to make the point.
+    disclosed = error_page(host, address, probe_path, exchange)
+    if disclosed:
+        found.append(disclosed)
     for path, (severity, signature) in EXPOSURE_PATHS.items():
         network.scope.require_address(host, address)
         exchange = network.request(host, address, "GET", path)
@@ -154,6 +162,10 @@ def exposures(network, host):
         content_type = header(headers, "content-type").split(";")[0].strip().lower()[:80]
         checked.append({"path": path, "status": status})
         if status in (404, 410) or status >= 500 or not body or soft_404(baseline, status, content_type, len(body)):
+            if not disclosed:
+                disclosed = error_page(host, address, path, exchange)
+                if disclosed:
+                    found.append(disclosed)
             continue
         text = text_of(body)
         matched = bool(signature.search(text[:20000]))
@@ -164,10 +176,24 @@ def exposures(network, host):
             facts["variables"] = sorted(set(re.findall(r"(?m)^([A-Z][A-Z0-9_]{1,63})=", text)))[:50]
         elif path not in SENSITIVE:
             facts["preview"] = snippet(text)
+        web_posture.annotate(facts, status, headers, body)
         found.append(observation(host, exchange, facts))
     summary = {"host": host, "address": str(address), "baseline_status": baseline[0],
-               "checked": checked, "exposed": [obs[0]["path"] for obs in found if obs[0]["signature_matched"]]}
+               "checked": checked, "exposed": [obs[0]["path"] for obs in found if obs[0].get("signature_matched")],
+               "debug_pages": [obs[0]["path"] for obs in found if obs[0].get("disclosure")]}
     return found, summary
+
+
+def error_page(host, address, path, exchange):
+    """An observation of an error or not-found response that shows a debug page or stack trace, else None."""
+    status, headers, body = exchange
+    facts = web_posture.annotate({}, status, headers, body)
+    if not facts.get("disclosure"):
+        return None
+    facts.update({"host": host, "address": str(address), "path": path, "url": f"https://{host}{path}",
+                  "http_status": status, "content_type": header(headers, "content-type").split(";")[0].strip()[:80],
+                  "content_length": len(body), "signature_matched": False})
+    return observation(host, exchange, facts)
 
 
 def reportable(facts):

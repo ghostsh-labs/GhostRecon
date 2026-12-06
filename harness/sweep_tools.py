@@ -56,6 +56,8 @@ class SweepTool:
             return ["takeover", "--target", target, "--mode", "passive"]
         if name == "dns_records":
             return ["dns-records", "--target", target, "--mode", "passive"]
+        if name == "vulns":
+            return ["vulns", "--root", target, "--mode", "passive"]
         if name == "netblocks":
             return ["run", "--source", "bgp", "--kind", "asn", "--seed", target]
         if name == "github_pivot":
@@ -92,7 +94,8 @@ TOOLS = {tool.name: tool for tool in (
     SweepTool("httpx", "active", ("domain", "ip"), "HTTPS root fingerprint: status, title, technologies, TLS.",
               binary="httpx"),
     SweepTool("probe", "active", ("domain", "ip"), "GhostRecon HTTPS probe: certificate, root page, robots, "
-              "sitemap, security.txt, favicon."),
+              "sitemap, security.txt, favicon, same-origin scripts and the source maps they name. API routes in the "
+              "code become endpoint_reference leads; debug pages and served source maps become findings."),
     SweepTool("nmap", "active", ("ip",), "TCP connect scan with service detection (nmap -sT -sV, top 1000 ports).",
               binary="nmap"),
     SweepTool("verify", "active", ("url",), "One GET of a URL the evidence published (sitemap, robots, archive): "
@@ -112,6 +115,10 @@ TOOLS = {tool.name: tool for tool in (
     SweepTool("dns_records", "passive", ("domain",), "The domain's MX, TXT (SPF, service verification tokens), NS "
               "and DMARC records from a public resolver: mail provider, verified SaaS, SPF sender addresses that can "
               "be the real servers behind a CDN, and weak email policy. Pure DNS; never contacts the target."),
+    SweepTool("vulns", "passive", ("domain",), "Known-exploited (CISA KEV) and critical CVEs from the NVD for "
+              "software versions the case already recorded (server banners, httpx technologies, nmap versions). "
+              "Sends only product names and versions; never contacts the target. Target: the root domain. Needs "
+              "versions from probe, httpx or nmap first; available again when new versions are recorded."),
     SweepTool("netblocks", "passive", ("asn",), "Announced IP prefixes (netblocks) of an ASN registered to the "
               "target, from RIPEstat. Surfaces owned ranges that may host assets outside a CDN; never scans them."),
     SweepTool("dnsx_all", "passive", ("domain",), "Resolve EVERY unchecked discovered host under the root domain "

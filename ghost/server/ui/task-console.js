@@ -15,7 +15,8 @@ const SECTIONS = [
 const BADGE = {high: "HIGH", medium: "MED", low: "LOW", lead: "CHECK", info: "INFO", closed: "CLOSED"};
 const CATEGORY = {leaked_credential: "Leaked credential", exposed_service: "Exposed service",
   dangling_dns: "Dangling DNS (possible takeover)", exposed_storage: "Exposed storage", shadow_it: "Shadow IT",
-  infrastructure_link: "Infrastructure link", weak_email_posture: "Weak email posture"};
+  infrastructure_link: "Infrastructure link", weak_email_posture: "Weak email posture",
+  vulnerable_software: "Known-vulnerable version"};
 const IMPACT = {data: "exposes data", control: "gives control of a resource", information: "reveals information only",
   none: "shows no exposure"};
 const WEB_HOSTS = 12;
@@ -34,7 +35,8 @@ function describe(finding, artifact, seed) {
     title = (artifact.classification === "public_client_key" ? "Public client key" : "Leaked credential") + ": " +
       words(artifact.secret_type);
   }
-  let path = typeof facts.path === "string" ? facts.path : "";
+  let path = typeof facts.path === "string" ? facts.path
+    : typeof facts.source_map_path === "string" ? facts.source_map_path : "";
   if (!path && seed?.kind === "url") {
     try {
       path = new URL(seed.value).pathname;
@@ -42,7 +44,18 @@ function describe(finding, artifact, seed) {
       path = "";
     }
   }
-  if (finding.category === "exposed_service" && path && path !== "/") title += ": " + path;
+  if (finding.category === "exposed_service" && facts.disclosure === true) {
+    // A disclosure GhostRecon verified in code in the response itself.
+    const posture = factsOf({facts: facts.posture});
+    const debug = Array.isArray(posture.debug_page) && posture.debug_page.length > 0;
+    title = facts.source_map_path ? "Source map served" : posture.directory_listing && !debug ? "Directory listing"
+      : "Debug page or stack trace";
+  }
+  if (finding.category === "exposed_service" && path.startsWith("/ghostrecon-")) title += " on the not-found page";
+  else if (finding.category === "exposed_service" && path && path !== "/") title += ": " + path;
+  if (finding.category === "vulnerable_software" && typeof facts.product === "string") {
+    title += ": " + facts.product + " " + (typeof facts.version === "string" ? facts.version : "");
+  }
   if (finding.category === "dangling_dns" && typeof facts.cname_target === "string") title += " → " + facts.cname_target;
   const observed = Array.isArray(facts.observations) ? facts.observations.find(row => row && typeof row === "object") : null;
   const status = Number.isInteger(facts.http_status) ? facts.http_status
@@ -50,7 +63,8 @@ function describe(finding, artifact, seed) {
   const page = typeof facts.title === "string" ? facts.title : typeof observed?.title === "string" ? observed.title : "";
   const where = artifact?.repo_or_url ? [artifact.repo_or_url, artifact.file_path].filter(Boolean).join(" ")
     : facts.script_path || facts.url || "";
-  const detail = typeof facts.note === "string" && facts.note ? facts.note
+  // A credential found on a page that also shows a debug page keeps its own evidence line, not the page's note.
+  const detail = finding.category !== "leaked_credential" && typeof facts.note === "string" && facts.note ? facts.note
     : [artifact?.masked_preview, where && "in " + where, status !== null ? "HTTP " + status : "",
       page && "“" + page + "”", facts.auth_wall ? "behind an auth wall" : ""].filter(Boolean).join(" · ");
   // An exposure means content was served; one confirmed on an error page predates the 2xx gate and needs a look.

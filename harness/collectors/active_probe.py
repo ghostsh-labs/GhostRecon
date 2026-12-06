@@ -2,10 +2,12 @@
 """A bounded HTTPS observation of one operator-approved host."""
 
 from html.parser import HTMLParser
+import json
 import re
 from urllib.parse import urljoin, urlsplit
 from xml.etree import ElementTree
 
+from .. import web_posture
 from ..orgs import github_orgs
 from ..pivots import certificate_pivots, mmh3_favicon_hash
 from ..recon import clean_facts, http_technologies, observation
@@ -14,7 +16,7 @@ from ..secrets import detect, digest
 
 METADATA = ("/robots.txt", "/sitemap.xml", "/.well-known/security.txt")
 REVIEW = {"admin", "administrator", "debug", "swagger", "swagger-ui", "swagger.json", "openapi", "openapi.json"}
-INTEREST = REVIEW | {"api", "stage", "staging"}
+INTEREST = REVIEW | {"api", "graphql", "stage", "staging"}
 SAFE_PATH = re.compile(r"/[A-Za-z0-9_./-]{0,240}")
 # A script src may carry a cache-busting query (main.9f3a.js?v=2); keep it when fetching the asset.
 SAFE_TARGET = re.compile(r"/[A-Za-z0-9_./~%-]{0,240}(?:\?[A-Za-z0-9_.~%=&/-]{0,240})?")
@@ -25,6 +27,20 @@ MAX_SCRIPTS = 10
 # robots.txt Disallow lines are the site naming areas it keeps out of search engines. Every concrete one is a
 # lead worth one GET; sitemap entries are ordinary content pages, so only the INTEREST ones are kept there.
 MAX_DISALLOWED = 20
+# A bundle that names its source map ("//# sourceMappingURL=app.js.map", or a SourceMap header) publishes it:
+# fetching that one file follows the site's own link. Maps are never guessed from a bundle's name.
+SOURCE_MAP = re.compile(r"(?m)^[ \t]*//[#@][ \t]*sourceMappingURL=([^\s'\"]{1,300})[ \t]*$")
+MAX_MAPS = 3
+# Same-origin API routes the code names as string literals ("/api/v1/orders"), possibly JSON-escaped in a map.
+ROUTE_LITERAL = re.compile(r"[\"'`](/[A-Za-z0-9_./-]{1,200}?)\\?[\"'`]")
+ROUTE_SEGMENTS = {"api", "graphql"}
+STATIC = (".js", ".mjs", ".css", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".woff", ".woff2",
+          ".ttf", ".eot", ".mp4", ".webm", ".html")
+# A route named like an action is never offered for a GET, even though GET should not change anything.
+ACTION = re.compile(r"(?i)(?:^|[/_.-])(?:delete|remove|destroy|drop|reset|logout|log-out|signout|sign-out|purge|"
+                    r"truncate|wipe|kill|shutdown|restart|reboot|cancel|unsubscribe|revoke|disable|deactivate)"
+                    r"(?:$|[/_.-])")
+MAX_ROUTES = 15
 
 
 class Title(HTMLParser):
@@ -176,6 +192,69 @@ def javascript_references(network, host, text):
     return sorted(names)[:100], sorted(urls)[:100]
 
 
+def api_routes(host, text):
+    """Same-origin API routes named as string literals in code, as https URLs on this host. Static assets and
+    routes named like actions (delete, logout, reset...) are left out."""
+    authority = f"[{host}]" if ":" in host else host
+    routes = set()
+    for path in ROUTE_LITERAL.findall(text):
+        segments = path.lower().split("/")
+        if ("//" in path or "/../" in path + "/" or not ROUTE_SEGMENTS.intersection(segments[1:4])
+                or path.lower().endswith(STATIC) or ACTION.search(path) or not SAFE_PATH.fullmatch(path)):
+            continue
+        routes.add(f"https://{authority}{path}")
+        if len(routes) == MAX_ROUTES:
+            break
+    return sorted(routes)
+
+
+def source_map_target(network, host, script, headers, text):
+    """The same-origin path of the source map a bundle names, or None. data: URIs and other hosts are ignored."""
+    named = next((value for key, value in headers if key.lower() in {"sourcemap", "x-sourcemap"}), "")
+    if not named:
+        found = SOURCE_MAP.findall(text[-4096:])
+        named = found[-1] if found else ""
+    if not named or named.startswith("data:") or any(ord(char) < 33 for char in named) or "\\" in named:
+        return None
+    origin = f"https://[{host}]" if ":" in host else f"https://{host}"
+    try:
+        url = urlsplit(urljoin(origin + script, named))
+        name = endpoint(url.hostname or "")
+        port = url.port
+    except ValueError:
+        return None
+    target = url.path + (f"?{url.query}" if url.query else "")
+    if (url.scheme != "https" or name != host or port not in (None, 443) or url.username is not None
+            or url.password is not None or url.fragment or not url.path.endswith(".map")
+            or not SAFE_TARGET.fullmatch(target) or "/../" in url.path):
+        return None
+    return target
+
+
+def source_map_files(body):
+    """The source file names a served source map lists, or None if the body is not a source map."""
+    try:
+        data = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("sources"), list) or "mappings" not in data:
+        return None
+    return [value for value in data["sources"] if isinstance(value, str)]
+
+
+def source_sample(sources):
+    """First-party source paths, without bundler prefixes or third-party packages."""
+    sample = set()
+    for value in sources:
+        if "node_modules" in value or value.startswith(("webpack/", "(webpack)")):
+            continue
+        cleaned = re.sub(r"^[A-Za-z]+://[^/]*/", "", value).lstrip("./")
+        cleaned = re.sub(r"[^A-Za-z0-9_./@+-]", "", cleaned)[:120]
+        if cleaned:
+            sample.add(cleaned)
+    return sorted(sample)[:30]
+
+
 def tls_observation(network, host, address):
     cert, der, version = network.tls_certificate(host, address)
     sans = []
@@ -215,6 +294,7 @@ def collect(network, host):
             facts["technologies"] = http_technologies(headers)
             facts["headers"] = {key.lower(): value for key, value in headers
                                 if key.lower() in {"server", "x-powered-by"}}
+            web_posture.annotate(facts, status, headers, body)
             if 200 <= status < 300:
                 text = body.decode("utf-8", errors="replace")
                 title = Title()
@@ -239,6 +319,7 @@ def collect(network, host):
         if "headers" in masked:
             masked["headers"] = {key: value[:200] for key, value in masked["headers"].items()}
         yield masked, digest_value, rows, source
+    map_paths = []
     for path in script_paths:
         network.scope.require_address(host, address)
         try:
@@ -250,9 +331,17 @@ def collect(network, host):
         content_type = next((value for key, value in headers if key.lower() == "content-type"), "")
         media = content_type.split(";")[0].strip().lower()
         is_code = JS_ASSET.search(urlsplit(path).path) is not None or "javascript" in media or "ecmascript" in media
-        names, urls = javascript_references(network, host, body.decode("utf-8", errors="replace"))
+        text = body.decode("utf-8", errors="replace")
+        names, urls = javascript_references(network, host, text)
         facts = {"host": host, "address": str(address), "http_status": status, "script_path": path,
                  "content_type": media[:100]}
+        if 200 <= status < 300 and is_code:
+            urls = sorted(set(urls) | set(api_routes(host, text)))[:100]
+            named = source_map_target(network, host, path, headers, text)
+            if named:
+                facts["source_map"] = named
+                if named not in map_paths and len(map_paths) < MAX_MAPS:
+                    map_paths.append(named)
         if names:
             facts["hostnames"] = names
         if urls:
@@ -260,6 +349,30 @@ def collect(network, host):
         # observation(code=True) scans the bundle with the typed secret patterns only: the generic
         # key=value rule matches minifier syntax far more than real secrets in minified JavaScript.
         yield observation(host, exchange, facts, code=is_code)
+    for path in map_paths:
+        network.scope.require_address(host, address)
+        try:
+            exchange = network.request(host, address, "GET", path)
+        except ValueError:
+            continue  # a map over the evidence limit is skipped like an oversize bundle
+        status, headers, body = exchange
+        facts = {"host": host, "address": str(address), "http_status": status, "source_map_path": path,
+                 "content_type": next((value for key, value in headers if key.lower() == "content-type"),
+                                      "").split(";")[0].strip().lower()[:100]}
+        sources = source_map_files(body) if 200 <= status < 300 else None
+        if sources is not None:
+            text = body.decode("utf-8", errors="replace")
+            names, urls = javascript_references(network, host, text)
+            urls = sorted(set(urls) | set(api_routes(host, text)))[:100]
+            facts.update({"source_files": len(sources), "source_sample": source_sample(sources)})
+            if names:
+                facts["hostnames"] = names
+            if urls:
+                facts["url_references"] = urls
+            web_posture.flag(facts, "low", f"The site serves the source map {path}: the original source of its "
+                                           f"scripts ({len(sources)} files) is readable by anyone.")
+        # The map embeds the original source (sourcesContent): scan it for typed secrets like a bundle.
+        yield observation(host, exchange, facts, code=True)
 
 
 def exposure_references(facts):

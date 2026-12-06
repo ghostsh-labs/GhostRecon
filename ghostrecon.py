@@ -17,7 +17,7 @@ import traceback
 from pathlib import Path
 
 from harness import (batch, brief, cases, dns_records, followup, ioc_export, orgs, overlaps, pivots,
-                     planner_context, reasoning, run_delta, stix, sweep_engine, takeover)
+                     planner_context, reasoning, run_delta, stix, sweep_engine, takeover, vulns)
 from harness.collectors import (active_probe, github_leaks, github_remote, infra_history, ioc_enrich, kali_runner,
                                 kali_wrappers, tenant_passive)
 from harness.recon import ACTIVE, DNS_TYPES, MAX_BYTES, PASSIVE, Network, clean_facts
@@ -28,7 +28,7 @@ from harness.state import STATES, Investigation, lock, save
 ROOT = Path(__file__).resolve().parent
 KINDS = ("domain", "organization", "asn", "ip", "email", "ioc")
 CATEGORIES = ("leaked_credential", "exposed_service", "dangling_dns", "shadow_it", "infrastructure_link",
-              "weak_email_posture", "exposed_storage")
+              "weak_email_posture", "exposed_storage", "vulnerable_software")
 FEEDS = ("passive_dns", "breach", "infrastructure", "organization")
 PASSIVE_KINDS = {source: info[2] for source, info in PASSIVE.items()} | {"ioc-enrich": {"domain", "ip"}}
 PLATFORMS = ("github", "gitlab", "gist", "local", "licensed_feed")
@@ -71,6 +71,7 @@ QUESTIONS = {
     "github-pivot": "What does the organization publish on GitHub, and do the repositories contain secrets?",
     "takeover": "Does this host's CNAME point to an unclaimed third-party service (subdomain takeover)?",
     "dns-records": "Which mail servers, SPF senders, DMARC policy and verified services does this domain publish?",
+    "vulns": "Which recorded software versions have known-exploited or critical CVEs?",
 }
 
 
@@ -170,6 +171,10 @@ def register_parser():
                                       help="read a domain's MX, SPF, DMARC, NS and verification records (passive DNS)")
     records_cmd.add_argument("--target", required=True)
     records_cmd.add_argument("--mode", choices=("passive", "active"), default="passive")
+    vulns_cmd = commands.add_parser("vulns", allow_abbrev=False,
+                                    help="look up known CVEs (NVD, CISA KEV) for software versions already recorded")
+    vulns_cmd.add_argument("--root", required=True, help="the case's root domain")
+    vulns_cmd.add_argument("--mode", choices=("passive", "active"), default="passive")
     org = commands.add_parser("github-pivot", allow_abbrev=False,
                               help="inventory an organization's public repositories, then scan them with trufflehog")
     org.add_argument("--org", required=True)
@@ -231,7 +236,7 @@ def register_parser():
                     "ingest-secrets", "ingest-intel", "infer", "status", "workspace", "layout", "overlaps",
                     "finding", "triage", "plan", "hash-artifact", "import-stix", "diff", "auto", "ask", "review",
                     "dnsx-all", "httpx-all", "probe-all", "verify", "exposures", "origin", "github-pivot",
-                    "takeover", "dns-records"):
+                    "takeover", "dns-records", "vulns"):
         commands.choices[command].add_argument("--case", dest="case_slug", default=argparse.SUPPRESS)
     return parser
 
@@ -427,7 +432,7 @@ def run(args, db, directory):
 
 
 BATCH_COMMANDS = {"dnsx-all": "dnsx", "httpx-all": "httpx", "probe-all": "probe"}
-FOLLOWUP_COMMANDS = {"verify", "exposures", "origin", "github-pivot", "takeover", "dns-records"}
+FOLLOWUP_COMMANDS = {"verify", "exposures", "origin", "github-pivot", "takeover", "dns-records", "vulns"}
 VENDOR_ORGS = orgs.VENDOR_ORGS
 
 
@@ -470,7 +475,43 @@ def run_followup(args, catalog, slug, named, directory, scope_path):
         return run_takeover(args, catalog, slug, named, directory, scope)
     if args.command == "dns-records":
         return run_dns_records(args, catalog, slug, named, directory, scope)
+    if args.command == "vulns":
+        return run_vulns(args, catalog, slug, named, directory, scope)
     return run_github_pivot(args, catalog, slug, named, directory, scope)
+
+
+def run_vulns(args, catalog, slug, named, directory, scope):
+    root = user_seed("domain", args.root)
+    if scrub(root) != root or scope.excluded(root):
+        raise ValueError("Invalid or excluded collection target")
+    # Only product names and versions go to the NVD; the target is never contacted, so this runs passively.
+    network = Network(scope, "passive", rate_limit(directory))
+    observations, candidates, summary = vulns.collect(network, Investigation(directory, named=named), root)
+    if not summary["looked_up"]:
+        raise ValueError("No software versions in the case evidence yet: run probe, httpx or nmap first")
+    if not observations:
+        raise ValueError(f"NVD lookups failed: {summary['failed'][0]['reason']}")
+
+    def write(db):
+        edge = pivot(db, "domain", root, "vulns", "passive")
+        artifacts, findings, by_product = [], [], {}
+        for facts, sha256 in observations:
+            recorded = observe(db, edge, vulns.HOST, facts, sha256)
+            artifacts.append(recorded["artifact"])
+            by_product[facts["product"], facts["version"]] = recorded["artifact"]
+        for lead in candidates:
+            # A banner can be backported, so a match is a lead to check, never confirmed evidence of a flaw.
+            artifact = db.record("artifacts", {"pivot": edge, "confidence": "inferred",
+                                              "related": by_product[lead["product"], lead["version"]],
+                                              "relationship": "known_vulnerable_version", "facts": lead})
+            artifacts.append(artifact)
+            findings.append(db.finding(artifact, "vulnerable_software"))
+        evidence = sorted(sha256 for _, sha256 in observations)
+        recorded = observe(db, edge, "ghostrecon-vulns", summary, followup.json_digest([summary, evidence]))
+        return {"artifacts": [recorded["artifact"], *artifacts], "findings": list(dict.fromkeys(findings)),
+                **{key: summary[key] for key in ("looked_up", "flagged", "skipped", "failed")}}
+
+    return record_case(catalog, slug, named, directory, write)
 
 
 def run_dns_records(args, catalog, slug, named, directory, scope):
@@ -531,7 +572,9 @@ def run_verify(args, catalog, slug, named, directory, scope):
 
     def write(db):
         edge = pivot(db, "url", url, "verify", "active")
-        return {**observe(db, edge, platform, facts, sha256, rows), "facts": facts}
+        recorded = observe(db, edge, platform, facts, sha256, rows)
+        findings = [*recorded["findings"], *disclosure_findings(db, facts, recorded["artifact"])]
+        return {**recorded, "findings": list(dict.fromkeys(findings)), "facts": facts}
 
     return record_case(catalog, slug, named, directory, write)
 
@@ -550,12 +593,13 @@ def run_exposures(args, catalog, slug, named, directory, scope):
             recorded = observe(db, edge, platform, facts, sha256, rows)
             artifacts.append(recorded["artifact"])
             findings.extend(recorded["findings"])
-            if followup.reportable(facts):
+            if followup.reportable(facts) or facts.get("disclosure"):
                 findings.append(db.finding(recorded["artifact"], "exposed_service"))
         evidence = sorted(sha256 for _, sha256, _, _ in found)
         summary_id = observe(db, edge, "ghostrecon-exposures", summary, followup.json_digest([summary, evidence]))
         return {"artifacts": [summary_id["artifact"], *artifacts], "findings": list(dict.fromkeys(findings)),
                 "checked": len(summary["checked"]), "exposed": summary["exposed"],
+                "debug_pages": summary["debug_pages"],
                 "responses": [{key: facts[key] for key in ("path", "http_status", "severity", "signature_matched")}
                               for facts, _, _, _ in found]}
 
@@ -715,7 +759,14 @@ def run_github_pivot(args, catalog, slug, named, directory, scope):
 
 
 def record_probe_references(db, edge, facts, observed_id):
-    return record_references(db, edge, active_probe.exposure_references(facts), observed_id)
+    return [*record_references(db, edge, active_probe.exposure_references(facts), observed_id),
+            *disclosure_findings(db, facts, observed_id)]
+
+
+def disclosure_findings(db, facts, observed_id):
+    """A disclosure verified in code (debug page, directory listing, served source map) opens a finding on the
+    evidence itself, at the severity the collector recorded."""
+    return [db.finding(observed_id, "exposed_service")] if facts.get("disclosure") is True else []
 
 
 def record_references(db, edge, urls, observed_id):

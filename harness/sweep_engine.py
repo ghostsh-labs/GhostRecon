@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from . import batch, planner_context, reasoning, sweep_tools, untrusted
+from . import batch, planner_context, reasoning, sweep_tools, untrusted, vulns
 from . import followup
 from .ioc_export import indicators, normalize
 from .orgs import VENDOR_ORGS
@@ -53,7 +53,7 @@ GITHUB_ORG = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
 GITHUB_REPO = re.compile(r"https://github\.com/([A-Za-z0-9-]{1,39})/([A-Za-z0-9_.-]{1,100})")
 # Subdomain sources: one run on the root domain already covers every subdomain beneath it. dns_records reads the
 # mail and policy records, which live on the root domain.
-ROOT_ONLY = {"ct", "subfinder", "amass", "harvester", "gau", "dnstwist", "cloud_enum", "dns_records",
+ROOT_ONLY = {"ct", "subfinder", "amass", "harvester", "gau", "dnstwist", "cloud_enum", "dns_records", "vulns",
              *sweep_tools.BATCH}
 # With this many hosts unchecked by a tool, the single-host form is refused in favor of the batch form.
 BATCH_THRESHOLD = 3
@@ -78,7 +78,7 @@ CDN_ASNS = {"AS13335", "AS209242", "AS54113", "AS20940", "AS16625", "AS60068", "
 SOURCE_TOOL = {"ct": "ct", "archive": "archive", "tenant": "tenant", "pdns": "pdns", "ioc-enrich": "ioc",
                "github-inventory": "scan-github", "probe": "probe", "dns": "dnsx", "verify": "verify",
                "exposures": "exposures", "origin": "origin", "github-pivot": "github_pivot",
-               "takeover": "takeover", "bgp": "netblocks", "dns-records": "dns_records"}
+               "takeover": "takeover", "bgp": "netblocks", "dns-records": "dns_records", "vulns": "vulns"}
 # Registrant names that mean an IP sits in shared hosting or a CDN, so the ASN's netblocks are not the
 # target's own estate and must never be surfaced as a lead to enumerate. Matched at a word start, so
 # "CLOUDFLARENET" and "AMAZON-02" both count.
@@ -136,7 +136,9 @@ RECON_PLANNER_SYSTEM = (
     "Choose different valid steps; do not repeat a refused one.\n"
     "13. Run dns_records on the root domain early: mail servers, SPF senders and verification records name the "
     "providers a domain uses and can name the real servers behind a CDN. origin compares a host's certificate and "
-    "favicon, so run it only after probe has covered the host; it becomes available again when its inputs change.\n"
+    "favicon, so run it only after probe has covered the host; it becomes available again when its inputs change. "
+    "vulns checks the software versions already recorded against known CVEs: run it on the root domain once probe, "
+    "httpx or nmap have recorded versions; it becomes available again when new versions appear.\n"
     "14. UNEXPLORED, when present, lists steps GhostRecon worked out in code that are valid and have never run. "
     "Prefer them to stopping: dig into what the evidence already names before concluding.\n"
     "Output ONLY a JSON array of at most MAX_INTENTS objects, each "
@@ -541,8 +543,11 @@ def collect_leads(db, root_domain, cdn, done):
             if ("verify", url) not in done:
                 add(fid, "endpoint_reference", url, f"Published reference with unchecked reachability: {url}", sha256)
             continue
-        if artifact.get("secret_type") == "session_cookie":
-            continue  # a cookie the site issues to every visitor: nothing for a recon tool to follow up
+        if (artifact.get("secret_type") == "session_cookie"
+                or artifact.get("relationship") == "known_vulnerable_version"):
+            # A cookie the site issues to every visitor, or a CVE matched to a version banner: nothing a recon
+            # tool can follow up (checking a CVE would mean exploiting it). Both stay in the findings panel.
+            continue
         detail = facts.get("note") or " ".join(filter(None, (artifact.get("secret_type"),
                                                              artifact.get("classification")))) or ""
         add(fid, "unverified_exposure", facts.get("url") or facts.get("host") or seed_of(artifact),
@@ -612,16 +617,24 @@ def cdn_addresses(db):
 
 
 def refreshed_pairs(db):
-    """origin runs whose inputs changed since they ran, so the pair may run again.
+    """origin and vulns runs whose inputs changed since they ran, so the pair may run again.
 
     origin works from the host's certificate and favicon and from the domain's mail and SPF records. Run before
     the probe recorded them (or before dns_records), it finds nothing, and the plain no-duplicates rule would
     then block it for good."""
-    latest = {}
+    latest, lookups = {}, {}
     planner = db.planner
     for artifact in planner["artifacts"].values():
         facts = artifact.get("facts")
         pivot = planner["pivots"].get(artifact.get("pivot"))
+        if (pivot and pivot["source"] == "vulns" and isinstance(facts, dict) and "looked_up" in facts
+                and isinstance(facts.get("inputs"), str)):
+            # vulns works from the versions on record: new versions make the lookup worth repeating.
+            root = planner["seeds"].get(pivot["seed"], {}).get("value")
+            stamp = artifact.get("last_seen") or artifact.get("first_seen") or ""
+            if root and (root not in lookups or stamp >= lookups[root][0]):
+                lookups[root] = (stamp, facts["inputs"])
+            continue
         if (not pivot or pivot["source"] != "origin" or artifact.get("confidence") != "confirmed"
                 or not isinstance(facts, dict) or not isinstance(facts.get("fingerprints"), dict)
                 or not isinstance(facts.get("host"), str)):
@@ -637,6 +650,9 @@ def refreshed_pairs(db):
             changed = not any(facts["fingerprints"].values()) and followup.has_fingerprint(db, host)
         if changed:
             pairs.add(("origin", host))
+    if lookups:
+        current = vulns.inputs(db)
+        pairs.update(("vulns", root) for root, (_, recorded) in lookups.items() if recorded != current)
     return pairs
 
 
@@ -827,6 +843,8 @@ class Sweep:
         candidates = []
         if self.root_domain:
             candidates.append(("dns_records", self.root_domain, "mail, SPF and verification records were never read"))
+            candidates.append(("vulns", self.root_domain, "recorded software versions were never checked against "
+                                                          "known CVEs"))
         for lead in self.leads:
             if lead["type"] == "cdn_fronted_host":
                 candidates.append(("origin", lead["target"], "a CDN-fronted host with recorded fingerprints"))
@@ -894,6 +912,8 @@ class Sweep:
             raise Rejected(f"{target} is a shared CDN edge address; nmap would scan the CDN, not the organization")
         if name == "origin" and self.current_db is not None and not followup.has_fingerprint(self.current_db, target):
             raise Rejected(f"origin on {target} needs the host's certificate or favicon: probe it first")
+        if name == "vulns" and self.current_db is not None and not vulns.sightings(self.current_db):
+            raise Rejected("vulns needs software versions in the evidence: run probe, httpx or nmap first")
         if (name, target) in done or (name, target) in chosen:
             raise Rejected(f"{name} on {target} already ran or failed")
         return name, target, scrub(str(item.get("reason", "")))[:300]
