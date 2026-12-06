@@ -529,3 +529,24 @@ def test_nmap_is_refused_on_cdn_edge_addresses(case, monkeypatch):
     assert tools.calls == [("nmap", "8.8.4.4")]
     assert planner.planner_payloads()[0]["cdn_edge_ips"] == ["172.66.154.177"]
     assert any("shared CDN edge address" in row["summary"] for row in activity(case))
+
+
+class FakeDB:
+    def __init__(self, artifacts):
+        self.planner = {"artifacts": artifacts}
+
+
+def test_excerpt_verification_requires_a_success_response():
+    # Identical evidence text, but one response was served (200) and one was forbidden (403).
+    sha = "a" * 64
+    served = {"confidence": "confirmed", "sha256_of_evidence": sha,
+              "facts": {"url": "https://h/server-status", "http_status": 200, "body_note": "Apache Server Status for h"}}
+    forbidden = {"confidence": "confirmed", "sha256_of_evidence": "b" * 64,
+                 "facts": {"url": "https://h/server-status", "http_status": 403, "body_note": "Apache Server Status for h"}}
+    excerpt = "Apache Server Status"
+    # A 2xx response confirms; a 403 (error page with the same quotable text) must not.
+    assert sweep_engine.excerpt_verified(FakeDB({"a": served}), sha, excerpt) == "a"
+    assert sweep_engine.excerpt_verified(FakeDB({"b": forbidden}), "b" * 64, excerpt) is None
+    # Non-HTTP evidence (no http_status, e.g. a repo secret) is still confirmable on an excerpt match.
+    repo = {"confidence": "confirmed", "sha256_of_evidence": "c" * 64, "facts": {"note": "Apache Server Status token"}}
+    assert sweep_engine.excerpt_verified(FakeDB({"c": repo}), "c" * 64, excerpt) == "c"

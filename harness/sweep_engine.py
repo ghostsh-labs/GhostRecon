@@ -336,6 +336,12 @@ def excerpt_verified(db, artifact_sha256, excerpt):
         return None
     for uid, artifact in db.planner["artifacts"].items():
         if artifact.get("confidence") == "confirmed" and artifact.get("sha256_of_evidence") == artifact_sha256:
+            facts = artifact.get("facts")
+            status = facts.get("http_status") if isinstance(facts, dict) else None
+            # An exposure means the content was actually served. A 401/403/404/5xx response has a
+            # body too (an error page), so an excerpt match alone must not confirm it as exposed.
+            if isinstance(status, int) and not (200 <= status < 300):
+                continue
             text, dumped = evidence_text(artifact)
             if excerpt in text or excerpt in dumped:
                 return uid
