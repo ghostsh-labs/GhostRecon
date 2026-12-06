@@ -22,8 +22,16 @@ def test_case_canvas_drag_reload_and_overlap_panel(tmp_path):
                         "--platform", "licensed_feed", "--locator", "fixture", "--source", "infrastructure"],
                        input=b'{"indicators":[{"kind":"domain","value":"cdn.example.test"}]}',
                        check=True, capture_output=True)
-    # A finished sweep, written by the Python store, for the Go dashboard to read back.
+    # One exposure on the client case's recorded observation, for the findings panel.
+    from harness.state import Investigation, lock
     from harness.sweep_store import SweepStore
+
+    with lock(state / "cases" / "client"):
+        db = Investigation(state / "cases" / "client", named=True)
+        observed = next(uid for uid, row in db.planner["artifacts"].items() if row["confidence"] == "confirmed")
+        db.finding(observed, "exposed_service")
+        db.save()
+    # A finished sweep, written by the Python store, for the Go dashboard to read back.
 
     store = SweepStore(state / "cases" / "campaign")
     run_id = store.start_run(mode="passive", seed_kind="domain", seed_value="example.test", goal="", engine="claude",
@@ -102,6 +110,8 @@ def test_case_canvas_drag_reload_and_overlap_panel(tmp_path):
                 assert seed.locator(".node-kind").inner_text() == "DOMAIN"
                 assert seed.locator(".node-title").inner_text() == "example.test"
                 assert seed.get_attribute("data-root") == "true"
+                assert page.locator("#findings-summary").inner_text() == "No exposures recorded across 1 asset"
+                assert page.locator("#findings-copy").is_disabled()
                 assert page.locator("#overlap-count").inner_text() == "1"
                 # Overlap boxes are only built once shown, and edges carry no label pills.
                 assert page.locator('[data-kind="OVERLAP"]').count() == 0
@@ -203,6 +213,22 @@ def test_case_canvas_drag_reload_and_overlap_panel(tmp_path):
                 assert page.locator("#canvas-workspace").evaluate("(workspace) => workspace.classList.contains('is-expanded')")
                 page.keyboard.press("Escape")
                 assert not page.locator("#canvas-workspace").evaluate("(workspace) => workspace.classList.contains('is-expanded')")
+                # The findings panel summarizes the case: ranked rows, a jump to the map, and triage in place.
+                playwright.expect(page.locator("#findings-summary")).to_have_text("1 medium across 1 asset")
+                row = page.locator("#findings-panel .finding-row")
+                assert row.count() == 1 and row.locator(".finding-head strong").inner_text() == "Exposed service"
+                assert row.locator(".finding-meta").inner_text() == "example.test · unverified · evidence recorded"
+                row.get_by_role("button", name="Show on map").click()
+                playwright.expect(page.locator("#inspector")).to_contain_text("EXPOSURE · unverified")
+                assert page.locator('[data-kind="EXPOSURE"]').is_visible()
+                page.get_by_role("button", name="Copy summary").click()
+                assert "Exposed service" in page.evaluate("navigator.clipboard.readText()")
+                row.locator(".finding-triage summary").click()
+                row.get_by_label("Exposure status").select_option("false_positive")
+                row.get_by_role("button", name="Save triage").click()
+                playwright.expect(page.locator("#findings-summary")).to_have_text(
+                    "No exposures recorded across 1 asset")
+                playwright.expect(page.locator('#findings-panel .finding-section[data-level="closed"] > summary')).to_contain_text("1")
                 page.locator("#case-select").select_option("campaign")
                 playwright.expect(page.locator("#case-title")).to_have_text("campaign")
                 with page.expect_response(lambda response: response.url.endswith("/api/tasks/campaign/layout")) as reset:

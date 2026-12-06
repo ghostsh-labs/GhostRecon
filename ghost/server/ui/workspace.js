@@ -111,8 +111,13 @@ async function refresh() {
     });
   currentGraph = graph;
   renderOverlaps(alerts, graph, slug);
-  renderFindings(document.querySelector("#findings"), state,
-    (route, body) => scoped(slug, route, body), refresh, report, id => graph.select(id, true));
+  // "Show on map" opens the finding's asset on the canvas and brings the canvas into view.
+  const show = id => {
+    graph.select(id, true);
+    document.querySelector("#canvas-workspace").scrollIntoView({behavior: "smooth", block: "start"});
+  };
+  renderFindings(document.querySelector("#findings-panel"), state,
+    (route, body) => scoped(slug, route, body), refresh, report, show, meta?.title || slug);
 }
 
 function reload() {

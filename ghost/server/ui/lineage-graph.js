@@ -72,7 +72,7 @@ function addressesIn(facts) {
 // How much a finding matters on the map. Only evidence colours an asset: normal server behaviour (session cookies)
 // and unchecked page references are informational, and an analyst hypothesis on an inferred record that nothing
 // has confirmed yet is a lead to check. A leaked private credential or DNS-confirmed dangling record is high.
-function findingTier(finding, artifact) {
+export function findingTier(finding, artifact) {
   if (["false_positive", "remediated"].includes(finding.status)) return "";
   if (artifact?.relationship === "published_endpoint_reference" || artifact?.secret_type === "session_cookie") {
     return "info";
@@ -251,7 +251,8 @@ function graphData(state, overlaps, caseName) {
     }
     found.sort((left, right) => TIERS.indexOf(left.level) - TIERS.indexOf(right.level));
     const list = [...addresses];
-    const technologies = [...tech].slice(0, 6);
+    // httpx and the probe spell some names differently ("cloudflare" / "Cloudflare"): keep one of each.
+    const technologies = [...new Map([...tech].map(value => [value.toLowerCase(), value])).values()].slice(0, 6);
     card.counts = counts;
     card.severity = RISKS.find(level => counts[level]) || "";
     card.meta = [list.length ? list[0] + (list.length > 1 ? " +" + (list.length - 1) : "") : "",
@@ -263,6 +264,13 @@ function graphData(state, overlaps, caseName) {
       sources: sources.length, findings: found, is_new: fresh});
   }
   return {cards, links, hostOf};
+}
+
+// One summary per asset box, exactly as the map computes it, for the findings panel.
+export function assetSummaries(state) {
+  return [...graphData(state, [], name => name).cards.values()].filter(card => card.kind === "HOST")
+    .map(card => ({...card.detail, id: card.id, name: card.title, asset: card.asset, severity: card.severity,
+      counts: card.counts, root: Boolean(card.topLevel)}));
 }
 
 export function renderGraph(container, state, overlaps, caseName, save, controls) {

@@ -375,10 +375,77 @@ label { display: grid; gap: 4px; font-size: 12px; color: var(--secondary); }
 .inspector-findings { display: grid; gap: 4px; }
 .alert-item strong { font-family: var(--mono); font-size: 12px; }
 .alert-item small { color: var(--secondary); }
-.finding { padding: 10px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
-.finding p { font: 11px/1.5 var(--mono); margin: 4px 0; }
-.finding form { margin-top: 8px; }
-.finding form label { display: flex; align-items: center; }
+/* Findings: the case summary under the title. Ranked findings on the left, the mapped surface on the right. */
+.findings-panel { margin-bottom: 14px; border-top: 2px solid var(--tone, var(--line)); }
+.findings-panel[data-severity="high"] { --tone: var(--red); }
+.findings-panel[data-severity="medium"] { --tone: var(--amber); }
+.findings-panel[data-severity="low"] { --tone: var(--sky); }
+.findings-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; min-height: 0; }
+.findings-top p { font-size: 12px; color: var(--ink); }
+.findings-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(250px, 340px); gap: 0 18px; padding: 0 13px 13px; }
+.findings-list > p { color: var(--secondary); font-size: 12px; }
+.finding-section { border-top: 1px solid var(--line); }
+.finding-section > summary {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 0;
+  cursor: pointer;
+  color: var(--secondary);
+  font: 650 11px/1.4 var(--mono);
+  letter-spacing: .04em;
+  text-transform: uppercase;
+}
+.finding-section > summary span:last-child { color: var(--tier, var(--secondary)); }
+.finding-section[data-level="high"] { --tier: var(--red); }
+.finding-section[data-level="medium"] { --tier: var(--amber); }
+.finding-section[data-level="low"] { --tier: var(--sky); }
+.finding-row {
+  margin: 0 0 6px;
+  padding: 8px 10px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--tier, var(--muted));
+  border-radius: 4px;
+  overflow-wrap: anywhere;
+}
+.finding-head { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; }
+.finding-head strong { font: 650 13px/1.35 var(--mono); }
+.finding-tier { padding: 0 5px; color: var(--tier, var(--secondary)); border: 1px solid currentColor; border-radius: 3px; font: 650 10px/1.5 var(--mono); }
+.finding-meta, .finding-detail { margin-top: 3px; font: 11px/1.5 var(--mono); }
+.finding-meta { color: var(--secondary); }
+.finding-detail { color: var(--ink); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.finding-warning { margin-top: 4px; color: #fcd34d; font: 11px/1.5 var(--mono); }
+.finding-actions { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px 10px; margin-top: 6px; }
+.finding-actions > button { font-size: 11px; padding: 3px 8px; }
+.finding-triage > summary { cursor: pointer; padding: 3px 0; color: var(--secondary); font-size: 11px; }
+.finding-triage form { margin-top: 6px; gap: 8px; }
+.finding-triage form label { display: flex; align-items: center; }
+.surface { border-top: 1px solid var(--line); padding-top: 8px; min-width: 0; }
+.surface h4 { margin: 0 0 6px; color: var(--secondary); font: 650 11px/1.4 var(--mono); letter-spacing: .04em; text-transform: uppercase; }
+.surface h4:not(:first-child) { margin-top: 12px; }
+.surface-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 10px; margin: 0; }
+.surface-facts dt { color: var(--secondary); font: 11px/1.5 var(--mono); }
+.surface-facts dd { margin: 0; font: 11px/1.5 var(--mono); overflow-wrap: anywhere; }
+.surface-hosts { display: grid; gap: 3px; margin: 0; padding: 0; list-style: none; }
+.surface-hosts button {
+  display: grid;
+  grid-template-columns: 30px minmax(0, max-content) minmax(0, 1fr);
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  padding: 3px 6px;
+  text-align: left;
+  font: 11px/1.5 var(--mono);
+}
+.surface-hosts :is(.surface-name, .surface-about) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.surface-about { color: var(--secondary); }
+.surface-status { color: var(--secondary); font-weight: 650; }
+.surface-hosts [data-status="2"] .surface-status { color: var(--green); }
+.surface-hosts [data-status="3"] .surface-status { color: var(--sky); }
+.surface-hosts [data-status="5"] .surface-status { color: var(--amber); }
+.surface > p { margin-top: 5px; color: var(--secondary); font: 11px/1.5 var(--mono); }
+@media (max-width: 860px) { .findings-layout { grid-template-columns: 1fr; } }
 
 dialog {
   max-width: min(420px, calc(100% - 28px));
