@@ -13,8 +13,10 @@ const READABLE = .68; // an automatic view never opens smaller than this; Fit ca
 const OPEN_ZOOM = .85; // zoom for the automatic view when the whole map would be unreadable
 const FAR = .5; // below this zoom, boxes switch to a large-title overview style
 const MIN_ZOOM = .05;
-const TIERS = ["high", "medium", "low", "info"];
-const TIER_LABEL = {high: "high", medium: "med", low: "low"};
+const TIERS = ["high", "medium", "low", "lead", "info"];
+const RISKS = ["high", "medium", "low"]; // the tiers that colour an asset
+const CHIPS = {high: "high", medium: "med", low: "low", lead: "to check"};
+const levelName = level => level === "lead" ? "unconfirmed lead" : level;
 const ASSET_LABEL = {domain: "DOMAIN", ip: "IP", organization: "ORG", github_org: "ORG", github_user: "USER",
   repository: "REPO", asn: "ASN", email: "EMAIL", ioc: "IOC", case: "CASE", artifact_file: "FILE"};
 const FOLDING = new Set(["spawns", "yields", "overlaps_with"]); // links that fold away with their parent
@@ -67,20 +69,23 @@ function addressesIn(facts) {
   return found;
 }
 
-// How much a finding matters on the map. Normal server behaviour (session cookies) and unchecked page references
-// are informational, so they never colour an asset; a leaked private credential or dangling DNS is high.
+// How much a finding matters on the map. Only evidence colours an asset: normal server behaviour (session cookies)
+// and unchecked page references are informational, and an analyst hypothesis on an inferred record that nothing
+// has confirmed yet is a lead to check. A leaked private credential or DNS-confirmed dangling record is high.
 function findingTier(finding, artifact) {
   if (["false_positive", "remediated"].includes(finding.status)) return "";
+  if (artifact?.relationship === "published_endpoint_reference" || artifact?.secret_type === "session_cookie") {
+    return "info";
+  }
+  if (artifact?.confidence !== "confirmed" && finding.status !== "confirmed_exposure") return "lead";
   switch (finding.category) {
     case "dangling_dns":
     case "exposed_storage":
       return "high";
     case "leaked_credential":
-      if (artifact?.secret_type === "session_cookie") return "info";
       if (artifact?.classification === "public_client_key" || artifact?.secret_type === "credential_assignment") return "low";
       return "high";
     case "exposed_service": {
-      if (artifact?.relationship === "published_endpoint_reference") return "info";
       const severity = factsOf(artifact).severity;
       return TIERS.includes(severity) ? severity : "medium";
     }
@@ -212,7 +217,7 @@ function graphData(state, overlaps, caseName) {
   for (const [id, finding] of Object.entries(state.findings)) push(findingsOf, finding.artifact, [id, finding]);
   for (const card of hosts) {
     const addresses = new Set(), tech = new Set(), found = [];
-    const counts = {high: 0, medium: 0, low: 0, info: 0};
+    const counts = {high: 0, medium: 0, low: 0, lead: 0, info: 0};
     let status = null, rank = 9, title = "", ports = 0, evidence = 0, records = 0, fresh = false;
     const sources = pivotsOf.get(card.id) || [];
     for (const [pivotId, pivot] of sources) {
@@ -248,7 +253,7 @@ function graphData(state, overlaps, caseName) {
     const list = [...addresses];
     const technologies = [...tech].slice(0, 6);
     card.counts = counts;
-    card.severity = ["high", "medium", "low"].find(level => counts[level]) || "";
+    card.severity = RISKS.find(level => counts[level]) || "";
     card.meta = [list.length ? list[0] + (list.length > 1 ? " +" + (list.length - 1) : "") : "",
       status !== null ? "HTTP " + status : "", technologies.slice(0, 2).join(", "), ports ? plural(ports, "port") : "",
       !list.length && status === null && records ? records + (records === 1 ? " list entry" : " list entries") : ""]
@@ -338,7 +343,7 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
     // A big source branch (a probe with a dozen bundles, a wide exposure check) opens folded unless it led to an
     // exposure that matters.
     const kids = [...descendants(card.id)].map(id => cards.get(id));
-    if (kids.length >= FOLD_BRANCH && !kids.some(item => item.kind === "EXPOSURE" && item.level && item.level !== "info")) {
+    if (kids.length >= FOLD_BRANCH && !kids.some(item => item.kind === "EXPOSURE" && RISKS.includes(item.level))) {
       foldFirst.add(card.id);
     }
   }
@@ -517,9 +522,10 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
     const footer = node("span");
     footer.className = "node-footer";
     if (host) {
-      for (const level of ["high", "medium", "low"]) {
+      for (const level of [...RISKS, "lead"]) {
         if (!card.counts[level]) continue;
-        const chip = node("span", card.counts[level] + " " + TIER_LABEL[level]);
+        const chip = node("span", card.counts[level] + " " + CHIPS[level]);
+        if (level === "lead") chip.title = "Analyst hypotheses on inferred records; no evidence confirms them yet";
         chip.className = "node-chip";
         chip.dataset.level = level;
         footer.append(chip);
@@ -662,7 +668,7 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
         "- HTTP: " + clean(detail.http_status ?? "not fingerprinted"),
         "- Evidence: " + detail.evidence + " records from " + detail.sources + " sources",
         ...detail.findings.map(finding => "- Exposure: " + clean(finding.category.replaceAll("_", " ")) + " (" +
-          finding.level + ", " + clean(finding.status.replaceAll("_", " ")) + ")"), ""].join("\n");
+          levelName(finding.level) + ", " + clean(finding.status.replaceAll("_", " ")) + ")"), ""].join("\n");
     }
     const related = new Set([item.id, item.detail.artifact, item.detail.related, ...descendants(item.id)]);
     const linked = overlaps.filter(alert => related.has(alert.id) ||
@@ -721,7 +727,7 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
       button.className = "alert-item";
       button.dataset.level = finding.level;
       button.append(node("strong", finding.category.replaceAll("_", " ")),
-        node("small", finding.level + " · " + finding.status.replaceAll("_", " ")));
+        node("small", levelName(finding.level) + " · " + finding.status.replaceAll("_", " ")));
       button.onclick = () => select(finding.id, true);
       exposures.append(button);
     }

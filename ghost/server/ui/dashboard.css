@@ -295,10 +295,12 @@ label { display: grid; gap: 4px; font-size: 12px; color: var(--secondary); }
 }
 .node-chip[data-level="medium"] { --chip: var(--amber); }
 .node-chip[data-level="high"] { --chip: var(--red); }
+.node-chip[data-level="lead"] { --chip: var(--secondary); font-weight: 500; }
 /* Zoomed far out: drop the small print and enlarge names, so the overview stays readable. */
-.graph-world.zoom-far .node-select { grid-template-rows: 0 minmax(0, 1fr) 20px; }
-.graph-world.zoom-far :is(.node-header, .node-secondary, .node-port, .node-toggle, .node-digest, .node-count) { visibility: hidden; }
-.graph-world.zoom-far .node-title { font-size: 19px; line-height: 1.2; -webkit-line-clamp: 2; }
+.graph-world.zoom-far .node-select { grid-template-rows: minmax(0, 1fr) 20px; } /* the header is removed */
+.graph-world.zoom-far :is(.node-header, .node-secondary) { display: none; }
+.graph-world.zoom-far :is(.node-port, .node-toggle, .node-digest, .node-count) { visibility: hidden; }
+.graph-world.zoom-far .node-title { font-size: 17px; line-height: 1.2; -webkit-line-clamp: 2; }
 .node-toggle {
   position: absolute;
   z-index: 1;
