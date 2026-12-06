@@ -22,6 +22,9 @@ JS_ASSET = re.compile(r"\.m?js($|\?)")
 # Absolute https endpoints embedded in a bundle (API bases, callback URLs).
 JS_URL = re.compile(r"https://[A-Za-z0-9.-]{1,253}(?:/[A-Za-z0-9_./~%-]{0,240})?")
 MAX_SCRIPTS = 10
+# robots.txt Disallow lines are the site naming areas it keeps out of search engines. Every concrete one is a
+# lead worth one GET; sitemap entries are ordinary content pages, so only the INTEREST ones are kept there.
+MAX_DISALLOWED = 20
 
 
 class Title(HTMLParser):
@@ -60,11 +63,17 @@ class ScriptSources(HTMLParser):
 
 
 def metadata_values(path, text):
+    for _, value in metadata_entries(path, text):
+        yield value
+
+
+def metadata_entries(path, text):
+    """(directive, value) pairs: robots.txt allow/disallow/sitemap lines, or ("loc", url) from a sitemap."""
     if path == "/robots.txt":
         for line in text.splitlines():
             key, sep, value = line.split("#", 1)[0].partition(":")
             if sep and key.strip().lower() in {"allow", "disallow", "sitemap"}:
-                yield value.strip()
+                yield key.strip().lower(), value.strip()
     elif path == "/sitemap.xml" and "<!" not in text:
         try:
             root = ElementTree.fromstring(text)
@@ -74,15 +83,22 @@ def metadata_values(path, text):
             for item in root:
                 for field in item:
                     if field.tag.rsplit("}", 1)[-1] == "loc" and field.text:
-                        yield field.text.strip()
+                        yield "loc", field.text.strip()
+
+
+def disallowed(value):
+    """A robots.txt Disallow value that names one concrete path (no wildcard, pattern or bare root)."""
+    return (value not in ("", "/") and not any(char in value for char in "*$?#")
+            and SAFE_PATH.fullmatch(value) is not None)
 
 
 def references(network, host, path, body):
     origin = f"https://[{host}]" if ":" in host else f"https://{host}"
-    names, urls = set(), set()
-    for value in metadata_values(path, body.decode("utf-8", errors="replace")):
+    names, urls, hidden = set(), set(), 0
+    for directive, value in metadata_entries(path, body.decode("utf-8", errors="replace")):
         if not value or any(ord(char) < 32 for char in value) or "\\" in value:
             continue
+        concrete = directive == "disallow" and disallowed(value)
         try:
             url = urlsplit(urljoin(origin, value))
             name = endpoint(url.hostname or "")
@@ -94,8 +110,11 @@ def references(network, host, path, body):
             continue
         if name != host:
             names.add(name)
-        if (url.query or url.fragment or not SAFE_PATH.fullmatch(url.path)
-                or not INTEREST.intersection(url.path.lower().split("/"))):
+        if url.query or url.fragment or not SAFE_PATH.fullmatch(url.path):
+            continue
+        if concrete and hidden < MAX_DISALLOWED:
+            hidden += 1
+        elif not INTEREST.intersection(url.path.lower().split("/")):
             continue
         authority = f"[{name}]" if ":" in name else name
         urls.add(f"https://{authority}{url.path}")
@@ -244,5 +263,7 @@ def collect(network, host):
 
 
 def exposure_references(facts):
+    # robots.txt references were already narrowed to concrete Disallow paths and INTEREST paths in references().
+    robots = facts.get("metadata_path") == "/robots.txt"
     return [url for url in facts.get("url_references", [])
-            if "[redacted]" not in url and INTEREST.intersection(urlsplit(url).path.lower().split("/"))]
+            if "[redacted]" not in url and (robots or INTEREST.intersection(urlsplit(url).path.lower().split("/")))]

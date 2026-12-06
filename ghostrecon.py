@@ -16,8 +16,8 @@ import time
 import traceback
 from pathlib import Path
 
-from harness import (batch, brief, cases, followup, ioc_export, orgs, overlaps, pivots, planner_context,
-                     reasoning, run_delta, stix, sweep_engine, takeover)
+from harness import (batch, brief, cases, dns_records, followup, ioc_export, orgs, overlaps, pivots,
+                     planner_context, reasoning, run_delta, stix, sweep_engine, takeover)
 from harness.collectors import (active_probe, github_leaks, github_remote, infra_history, ioc_enrich, kali_runner,
                                 kali_wrappers, tenant_passive)
 from harness.recon import ACTIVE, DNS_TYPES, MAX_BYTES, PASSIVE, Network, clean_facts
@@ -70,6 +70,7 @@ QUESTIONS = {
     "origin": "Is the server behind the CDN reachable directly?",
     "github-pivot": "What does the organization publish on GitHub, and do the repositories contain secrets?",
     "takeover": "Does this host's CNAME point to an unclaimed third-party service (subdomain takeover)?",
+    "dns-records": "Which mail servers, SPF senders, DMARC policy and verified services does this domain publish?",
 }
 
 
@@ -165,6 +166,10 @@ def register_parser():
                                        help="check a host's CNAME for a dangling third-party service (takeover)")
     takeover_cmd.add_argument("--target", required=True)
     takeover_cmd.add_argument("--mode", choices=("passive", "active"), default="passive")
+    records_cmd = commands.add_parser("dns-records", allow_abbrev=False,
+                                      help="read a domain's MX, SPF, DMARC, NS and verification records (passive DNS)")
+    records_cmd.add_argument("--target", required=True)
+    records_cmd.add_argument("--mode", choices=("passive", "active"), default="passive")
     org = commands.add_parser("github-pivot", allow_abbrev=False,
                               help="inventory an organization's public repositories, then scan them with trufflehog")
     org.add_argument("--org", required=True)
@@ -226,7 +231,7 @@ def register_parser():
                     "ingest-secrets", "ingest-intel", "infer", "status", "workspace", "layout", "overlaps",
                     "finding", "triage", "plan", "hash-artifact", "import-stix", "diff", "auto", "ask", "review",
                     "dnsx-all", "httpx-all", "probe-all", "verify", "exposures", "origin", "github-pivot",
-                    "takeover"):
+                    "takeover", "dns-records"):
         commands.choices[command].add_argument("--case", dest="case_slug", default=argparse.SUPPRESS)
     return parser
 
@@ -328,7 +333,14 @@ def collect(args, db, directory, scope, value):
     options = (args.record or "A",) if args.mode == "active" or args.source == "dns" else ()
     facts, sha256, rows, platform = action(args.source, args.kind, value, *options)
     edge = pivot(db, args.kind, scrub(value), args.source, args.mode)
-    return observe(db, edge, scrub(platform), clean_facts(facts), sha256, rows)
+    facts = clean_facts(facts)
+    result = observe(db, edge, scrub(platform), facts, sha256, rows)
+    if args.source == "archive" and isinstance(facts, dict):
+        # Archived backup, config and admin paths become leads the sweep can check with one verify each.
+        urls = [url for url in facts.get("url_references", []) if "[redacted]" not in url]
+        result["findings"] = list(dict.fromkeys(result["findings"] + record_references(db, edge, urls,
+                                                                                         result["artifact"])))
+    return result
 
 
 def ingest(args, db, value):
@@ -415,7 +427,7 @@ def run(args, db, directory):
 
 
 BATCH_COMMANDS = {"dnsx-all": "dnsx", "httpx-all": "httpx", "probe-all": "probe"}
-FOLLOWUP_COMMANDS = {"verify", "exposures", "origin", "github-pivot", "takeover"}
+FOLLOWUP_COMMANDS = {"verify", "exposures", "origin", "github-pivot", "takeover", "dns-records"}
 VENDOR_ORGS = orgs.VENDOR_ORGS
 
 
@@ -456,7 +468,33 @@ def run_followup(args, catalog, slug, named, directory, scope_path):
         return run_origin(args, catalog, slug, named, directory, scope)
     if args.command == "takeover":
         return run_takeover(args, catalog, slug, named, directory, scope)
+    if args.command == "dns-records":
+        return run_dns_records(args, catalog, slug, named, directory, scope)
     return run_github_pivot(args, catalog, slug, named, directory, scope)
+
+
+def run_dns_records(args, catalog, slug, named, directory, scope):
+    target = user_seed("domain", args.target)
+    if scrub(target) != target or scope.excluded(target):
+        raise ValueError("Invalid or excluded collection target")
+    # Public-resolver lookups only; the domain's own servers are never contacted, so this runs passively.
+    network = Network(scope, "passive", rate_limit(directory))
+    facts, sha256, candidates = dns_records.collect(network, target, scope)
+
+    def write(db):
+        edge = pivot(db, "domain", target, "dns-records", "passive")
+        recorded = observe(db, edge, "dns.google", facts, sha256)
+        findings = list(recorded["findings"])
+        for candidate in candidates:
+            artifact = db.record("artifacts", {"pivot": edge, "confidence": "inferred",
+                                              "related": recorded["artifact"], "relationship": "dns_posture_candidate",
+                                              "facts": candidate["facts"]})
+            findings.append(db.finding(artifact, candidate["category"]))
+        return {"artifacts": [recorded["artifact"]], "findings": list(dict.fromkeys(findings)),
+                **{key: facts.get(key) for key in ("mx", "spf_addresses", "spf_policy", "dmarc_policy",
+                                                   "verification_providers")}}
+
+    return record_case(catalog, slug, named, directory, write)
 
 
 def run_takeover(args, catalog, slug, named, directory, scope):
@@ -544,7 +582,22 @@ def run_origin(args, catalog, slug, named, directory, scope):
     else:
         addresses = [host]
     cdn_fronted = any(followup.in_cdn(value, cdn_ips) for value in addresses)
+    inputs = followup.origin_inputs(db, host)
     candidates = followup.local_candidates(db, fingerprints, cdn_ips)
+    dns_addresses, mail_hosts = followup.dns_candidates(db, host)
+    for value, sources in dns_addresses.items():
+        candidates.setdefault(value, set()).update(sources)
+    for name in mail_hosts[:3]:
+        try:
+            _, answers = passive.dns(name, "A")
+        except Exception as error:
+            notes.append(f"DNS lookup for mail host {name} failed: " + describe_error(error))
+            continue
+        for value in answers:
+            try:
+                candidates.setdefault(str(ip(value)), set()).add("dns:mx")
+            except ValueError:
+                continue
     censys = []
     credentials = infra_history.censys_credentials()
     if credentials:
@@ -603,7 +656,7 @@ def run_origin(args, catalog, slug, named, directory, scope):
                                    "result": outcome.get(candidate, "not contacted (passive mode)"
                                                          if args.mode != "active" else "not contacted")}
                                   for candidate in chosen],
-                   "notes": notes}
+                   "notes": notes, "inputs": inputs}
         summary_id = observe(db, edge, "ghostrecon-origin", summary,
                              followup.json_digest([summary, sorted(sha for _, _, sha, _ in handshakes if sha)]))
         return {"artifacts": [summary_id["artifact"], *artifacts], "findings": list(dict.fromkeys(findings)),
@@ -662,8 +715,13 @@ def run_github_pivot(args, catalog, slug, named, directory, scope):
 
 
 def record_probe_references(db, edge, facts, observed_id):
+    return record_references(db, edge, active_probe.exposure_references(facts), observed_id)
+
+
+def record_references(db, edge, urls, observed_id):
+    """One unverified lead per published or archived URL; the sweep checks each with a single verify."""
     findings = []
-    for url in active_probe.exposure_references(facts):
+    for url in urls:
         candidate = db.record("artifacts", {"pivot": edge, "confidence": "inferred",
                                             "related": observed_id, "relationship": "published_endpoint_reference",
                                             "facts": {"url_reference": url}})
@@ -764,11 +822,7 @@ def probe_host(args, db, directory):
         observed_id = recorded["artifact"]
         result["artifacts"].append(observed_id)
         result["findings"].extend(recorded["findings"])
-        for url in active_probe.exposure_references(facts):
-            candidate = db.record("artifacts", {"pivot": edge, "confidence": "inferred",
-                                                "related": observed_id, "relationship": "published_endpoint_reference",
-                                                "facts": {"url_reference": url}})
-            result["findings"].append(db.finding(candidate, "exposed_service"))
+        result["findings"].extend(record_probe_references(db, edge, facts, observed_id))
     db.save()
     return result
 

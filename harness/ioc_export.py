@@ -58,7 +58,8 @@ def indicators(source, facts):
         if key in facts:
             yield kind, facts[key], ""
     for key, kind, notes in (("hostnames", "host", ""), ("asns", "asn", ""),
-                              ("url_references", "url_reference", "Published reference with unverified reachability")):
+                              ("url_references", "url_reference", "Published reference with unverified reachability"),
+                              ("spf_addresses", "ip", "SPF-authorized sender address")):
         for value in facts.get(key, []):
             yield kind, value, notes
     if source in {"import-httpx", "run-httpx"}:
@@ -128,8 +129,9 @@ def build(db):
         evidence = observed.get("sha256_of_evidence", "")
         reference = normalize("url_reference", candidate.get("facts", {}).get("url_reference"))
         if reference and observed.get("confidence") == "confirmed" and HASH.fullmatch(evidence):
+            source = planner["pivots"].get(candidate.get("pivot"), {}).get("source", "probe")
             for finding in items:
-                add("exposure", reference[1], finding["status"], "probe", evidence,
+                add("exposure", reference[1], finding["status"], source, evidence,
                     observed.get("first_seen", ""), "Published endpoint reference with unverified reachability")
 
     return sorted(exported, key=lambda row: tuple(row[field] for field in FIELDS))

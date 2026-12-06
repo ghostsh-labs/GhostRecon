@@ -130,8 +130,8 @@ class SweepStore:
 
     def failures(self):
         """Every failed dispatch, oldest first: the sweep decides which ones may be retried."""
-        return self.rows("SELECT run_id, round, tool, target, message FROM sweep_tool_runs WHERE status = 'failed'"
-                         " ORDER BY id")
+        return self.rows("SELECT run_id, round, tool, target, message, finished_at FROM sweep_tool_runs"
+                         " WHERE status = 'failed' ORDER BY id")
 
     def completed_pairs(self):
         return {(row["tool"], row["target"]) for row in

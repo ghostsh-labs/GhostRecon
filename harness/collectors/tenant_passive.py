@@ -15,7 +15,12 @@ SUFFIXES = ("github.io", "herokuapp.com", "s3.amazonaws.com", "azurewebsites.net
 VERIFICATION = {
     "ms=": "microsoft", "google-site-verification=": "google",
     "atlassian-domain-verification=": "atlassian", "slack-domain-verification=": "slack",
-    "docusign=": "docusign",
+    "docusign=": "docusign", "facebook-domain-verification=": "facebook",
+    "apple-domain-verification=": "apple", "stripe-verification=": "stripe",
+    "zoom-domain-verification": "zoom", "adobe-idp-site-verification=": "adobe",
+    "dropbox-domain-verification=": "dropbox", "hubspot-developer-verification=": "hubspot",
+    "cisco-ci-domain-verification=": "cisco", "globalsign-domain-verification=": "globalsign",
+    "mongodb-site-verification=": "mongodb", "openai-domain-verification=": "openai",
 }
 CLOUD = {"login.microsoftonline.com": "public", "login.microsoftonline.us": "us-government",
          "login.chinacloudapi.cn": "china", "sts.windows.net": "public"}

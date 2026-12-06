@@ -2,7 +2,8 @@
 
 Every request goes through recon.Network, so each one is scope-checked before any I/O: the host and its
 whole CNAME chain must be authorized, the address must be public and not excluded, the connection is
-pinned to that address with verified TLS, only GET is used, and redirects are recorded, never followed.
+pinned to that address with verified TLS, only GET is used (HEAD for files named like backups or data
+exports, so their contents are never downloaded), and redirects are recorded, never followed.
 Response bodies stay in memory; only typed, credential-masked facts and a SHA-256 of the raw exchange
 are persisted.
 """
@@ -54,6 +55,10 @@ CDN_RANGES = tuple(ipaddress.ip_network(value) for value in (
     "162.158.0.0/15", "104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
     "151.101.0.0/16", "199.232.0.0/16", "146.75.0.0/16"))
 MAX_CANDIDATES = 10
+# Paths named like backups, dumps, keys or data exports. verify asks for their headers only (HEAD): whether the
+# file is served, its type and size answer the question, and its contents are never downloaded.
+DATA_FILES = (".bak", ".old", ".orig", ".save", ".swp", ".sql", ".zip", ".tar", ".gz", ".tgz", ".rar", ".7z",
+              ".db", ".sqlite", ".pem", ".key", ".csv", ".xls", ".xlsx", ".log")
 
 
 def header(headers, name):
@@ -85,25 +90,29 @@ def parse_url(url):
     return host, path, f"https://{authority}{path}"
 
 
-def guarded_get(network, host, path):
-    """Scope-checked address, pinned and TLS-verified GET; redirects are returned, never followed."""
+def guarded_get(network, host, path, method="GET"):
+    """Scope-checked address, pinned and TLS-verified GET (or HEAD); redirects are returned, never followed."""
     network.require_active(host)
     address = network.address(host)
     if not address.is_global:
         raise ValueError("The destination address is not public")
     network.scope.require_address(host, address)
-    return address, network.request(host, address, "GET", path)
+    return address, network.request(host, address, method, path)
 
 
 def verify(network, url):
-    """One GET of a URL the evidence already published. Returns an observation tuple."""
+    """One request for a URL the evidence already published: GET, or HEAD for a data file. Returns an
+    observation tuple."""
     host, path, normalized = parse_url(url)
-    address, exchange = guarded_get(network, host, path)
+    method = "HEAD" if path.lower().endswith(DATA_FILES) else "GET"
+    address, exchange = guarded_get(network, host, path, method)
     status, headers, body = exchange
     text = text_of(body)
     content_type = header(headers, "content-type").split(";")[0].strip().lower()[:80]
+    length = header(headers, "content-length").strip()
     facts = {"url": normalized, "host": host, "address": str(address), "http_status": status,
-             "content_type": content_type, "content_length": len(body)}
+             "content_type": content_type, "method": method,
+             "content_length": int(length) if method == "HEAD" and length.isdigit() else len(body)}
     if 300 <= status < 400 and header(headers, "location"):
         facts["redirect_location"] = header(headers, "location")[:300]  # recorded, not followed
     if "html" in content_type:
@@ -183,7 +192,8 @@ def host_fingerprints(db, host):
         pivot = planner["pivots"].get(artifact.get("pivot"))
         seed = planner["seeds"][pivot["seed"]]["value"] if pivot else ""
         rows = [facts, *[row for row in facts.get("observations", []) if isinstance(row, dict)]]
-        if facts.get("host") != host and seed != host:
+        # An origin handshake records what a candidate server presented, which is not the host's own certificate.
+        if (facts.get("host") != host and seed != host) or "candidate_ip" in facts:
             continue
         for row in rows:
             for key in found:
@@ -211,6 +221,44 @@ def local_candidates(db, fingerprints, cdn_ips):
             if usable:
                 candidates.setdefault(str(ip(address)), set()).update(f"case:{key}" for key in matched)
     return candidates
+
+
+def dns_candidates(db, host):
+    """({address: sources}, in-family mail hosts) from the dns-records evidence of the host's own domain.
+
+    A small site often sends mail from the server that also hosts it, so SPF sender addresses and the
+    domain's own mail servers are worth one TLS handshake each when looking for the origin behind a CDN."""
+    addresses, mail = {}, set()
+    planner = db.planner
+    for artifact in planner["artifacts"].values():
+        facts = artifact.get("facts")
+        pivot = planner["pivots"].get(artifact.get("pivot"))
+        if (artifact.get("confidence") != "confirmed" or not isinstance(facts, dict) or not pivot
+                or pivot["source"] != "dns-records"):
+            continue
+        root = facts.get("host")
+        if not isinstance(root, str) or not (host == root or host.endswith("." + root)):
+            continue
+        for value in facts.get("spf_addresses", []):
+            if isinstance(value, str):
+                addresses.setdefault(value, set()).add("dns:spf")
+        mail.update(name for name in facts.get("mx", [])
+                    if isinstance(name, str) and (name == root or name.endswith("." + root)))
+    return addresses, sorted(mail)
+
+
+def origin_inputs(db, host):
+    """Everything the origin check works from, as one digest. When it changes, an earlier origin run that found
+    nothing is worth repeating (for example, origin ran before the probe recorded the host's certificate)."""
+    fingerprints = host_fingerprints(db, host)
+    addresses, mail = dns_candidates(db, host)
+    return json_digest([{key: sorted(map(str, values)) for key, values in fingerprints.items()},
+                        sorted(addresses), mail])
+
+
+def has_fingerprint(db, host):
+    fingerprints = host_fingerprints(db, host)
+    return bool(fingerprints["certificate_sha256"] or fingerprints["tls_spki_sha256"] or fingerprints["favicon_mmh3"])
 
 
 def confirm_origin(network, host, candidate, fingerprints):

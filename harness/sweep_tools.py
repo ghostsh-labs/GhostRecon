@@ -54,6 +54,8 @@ class SweepTool:
             return [name, "--target", target, "--mode", "active"]
         if name == "takeover":
             return ["takeover", "--target", target, "--mode", "passive"]
+        if name == "dns_records":
+            return ["dns-records", "--target", target, "--mode", "passive"]
         if name == "netblocks":
             return ["run", "--source", "bgp", "--kind", "asn", "--seed", target]
         if name == "github_pivot":
@@ -64,7 +66,8 @@ class SweepTool:
 
 TOOLS = {tool.name: tool for tool in (
     SweepTool("ct", "passive", ("domain",), "Certificate-transparency subdomains (crt.sh, Cert Spotter fallback)."),
-    SweepTool("archive", "passive", ("domain",), "Hosts seen in the Wayback archive index."),
+    SweepTool("archive", "passive", ("domain",), "Hosts and subdomains seen in the Wayback archive index, plus "
+              "archived backup, config, log and admin/API paths, which become endpoint_reference leads to verify."),
     SweepTool("tenant", "passive", ("domain",), "Microsoft Entra tenant ID registered for the domain."),
     SweepTool("pdns", "passive", ("domain",), "Historical A/AAAA/CNAME records from AlienVault OTX.",
               needs_env="OTX_API_KEY"),
@@ -93,18 +96,22 @@ TOOLS = {tool.name: tool for tool in (
     SweepTool("nmap", "active", ("ip",), "TCP connect scan with service detection (nmap -sT -sV, top 1000 ports).",
               binary="nmap"),
     SweepTool("verify", "active", ("url",), "One GET of a URL the evidence published (sitemap, robots, archive): "
-              "status, title, content type, security headers, login wall, masked body snippet. Never follows "
-              "redirects."),
+              "status, title, content type, security headers, login wall, masked body snippet. Files named like "
+              "backups or data exports get a HEAD instead, so they are never downloaded. Never follows redirects."),
     SweepTool("exposures", "active", ("domain", "ip"), "GET a fixed list of 15 well-known config and metadata paths "
               "(/.git/HEAD, /.env, /swagger.json, /actuator/env, /server-status...) with soft-404 filtering. Secret "
               "values are never stored."),
-    SweepTool("origin", "active", ("domain",), "For a CDN-fronted host: find candidate origin IPs serving the same "
-              "certificate or favicon (case evidence, Censys if configured) and confirm by TLS handshake with the "
-              "host's SNI."),
+    SweepTool("origin", "active", ("domain",), "For a CDN-fronted host: find candidate origin IPs (case evidence "
+              "serving the same certificate or favicon, the domain's SPF sender addresses and mail servers from "
+              "dns_records, Censys if configured) and confirm by TLS handshake with the host's SNI. Needs the host's "
+              "certificate or favicon from probe first."),
     SweepTool("github_pivot", "passive", ("github_org",), "Inventory an organization's public repositories, then "
               "scan up to 5 with trufflehog if installed."),
     SweepTool("takeover", "passive", ("domain",), "Check a host's CNAME chain for a dangling pointer to an "
               "unclaimed third-party service (subdomain takeover). Pure DNS; never contacts the host or service."),
+    SweepTool("dns_records", "passive", ("domain",), "The domain's MX, TXT (SPF, service verification tokens), NS "
+              "and DMARC records from a public resolver: mail provider, verified SaaS, SPF sender addresses that can "
+              "be the real servers behind a CDN, and weak email policy. Pure DNS; never contacts the target."),
     SweepTool("netblocks", "passive", ("asn",), "Announced IP prefixes (netblocks) of an ASN registered to the "
               "target, from RIPEstat. Surfaces owned ranges that may host assets outside a CDN; never scans them."),
     SweepTool("dnsx_all", "passive", ("domain",), "Resolve EVERY unchecked discovered host under the root domain "

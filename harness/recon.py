@@ -8,7 +8,7 @@ import re
 import socket
 import ssl
 import time
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from .collectors import ct_passive
 from .scope import domain, ip
@@ -31,12 +31,23 @@ METADATA = {
 }
 MAX_BYTES = 1024 * 1024
 TIMEOUT = 8
-# Measured: the Wayback CDX index routinely takes 10-20 s before its first byte, and crt.sh
-# slows down sharply for large domains. Target hosts keep the short default.
-SLOW_PROVIDERS = {ct_passive.HOST: 30, "web.archive.org": 30, "otx.alienvault.com": 20}
+# Measured: the Wayback CDX index takes 10-50 s before its first byte (51 s on 2026-12-06 for a
+# 754-capture domain), and crt.sh slows down sharply for large domains. Target hosts keep the short default.
+SLOW_PROVIDERS = {ct_passive.HOST: 30, "web.archive.org": 60, "otx.alienvault.com": 20}
 RETRY_STATUS = {429, 500, 502, 503, 504}
 RETRY_DELAYS = (2, 5)
 RETRY_AFTER_CAP = 15
+ARCHIVE_LIMIT = 1000
+# Archived paths worth one later check: admin, API and pre-production areas, and files that are usually
+# backups, configuration, logs, keys or data exports. Ordinary pages are left out; an archive lists thousands.
+ARCHIVE_SEGMENTS = {"admin", "administrator", "api", "debug", "swagger", "swagger-ui", "openapi", "graphql",
+                    "staging", "stage", "dev", "internal", "backup", "backups", "old", "config", "private",
+                    "phpmyadmin", "cpanel", "console", "actuator", "export", "exports", "dump", "logs"}
+ARCHIVE_FILES = (".bak", ".old", ".orig", ".save", ".swp", ".sql", ".zip", ".tar", ".gz", ".tgz", ".rar", ".7z",
+                 ".env", ".ini", ".conf", ".config", ".cfg", ".log", ".yml", ".yaml", ".json", ".csv", ".xls",
+                 ".xlsx", ".db", ".sqlite", ".pem", ".key")
+ARCHIVE_PATH = re.compile(r"/[A-Za-z0-9_./-]{0,240}")
+MAX_ARCHIVE_REFERENCES = 25
 
 
 def request_timeout(host):
@@ -157,8 +168,9 @@ class Network:
         if source == "ct":
             return ct_passive.collect(self, value)
         if source == "archive":
-            query = {"url": value + "/*", "output": "json", "fl": "timestamp,original",
-                     "limit": 100, "collapse": "urlkey"}
+            # matchType=domain covers every subdomain; "url=<domain>/*" only ever listed the domain's own pages.
+            query = {"url": value, "matchType": "domain", "output": "json", "fl": "timestamp,original,statuscode",
+                     "limit": ARCHIVE_LIMIT, "collapse": "urlkey"}
         elif source == "github-org":
             if (not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?", value)
                     or value.lower() == "github"):
@@ -170,14 +182,9 @@ class Network:
         path += "?" + urlencode(query)
         exchange = self.fetch(host, self.provider_address(host, value), "GET", path)
         result = json_response(exchange, host)
-        # Project typed facts only. Evidence content and returned URLs stay in memory.
+        # Project typed facts only: host names, and the few archived paths worth checking (without query strings).
         if source == "archive":
-            from urllib.parse import urlsplit
-
-            facts = sorted({(date, name) for date, url in result[1:]
-                            if len(date) == 14 and date.isascii() and date.isdigit()
-                            and (name := clean_domain(urlsplit(url).hostname or ""))
-                            and (name == value or name.endswith("." + value))})
+            facts = archive_facts(result[1:], value)
         elif source == "bgp":
             facts = sorted({str(ipaddress.ip_network(item["prefix"])) for item in result["data"]["prefixes"]})[:500]
         elif source == "github-org":
@@ -301,6 +308,59 @@ def clean_domain(value):
         return domain(value.removeprefix("*."))
     except ValueError:
         return ""
+
+
+def archived_reference(url, root):
+    """The https URL of an archived path worth one later check, or None.
+
+    The query string is dropped (it can carry session tokens, and verify takes a bare path); http
+    captures are checked over https, the only scheme verify uses."""
+    try:
+        parts = urlsplit(url)
+        name = clean_domain(parts.hostname or "")
+        port = parts.port
+    except ValueError:
+        return None
+    if (parts.scheme not in ("http", "https") or not name or not (name == root or name.endswith("." + root))
+            or parts.username or parts.password or port not in (None, 80, 443)):
+        return None
+    path = parts.path
+    # /.well-known/ files are standard public metadata that crawlers request on every site.
+    if not ARCHIVE_PATH.fullmatch(path) or "/../" in path + "/" or path.startswith("/.well-known/"):
+        return None
+    low = path.lower()
+    if not (low.endswith(ARCHIVE_FILES) or ARCHIVE_SEGMENTS.intersection(low.split("/"))):
+        return None
+    return f"https://{name}{path}"
+
+
+def archive_facts(rows, root):
+    """Hosts under ``root`` seen in the archive index, plus up to MAX_ARCHIVE_REFERENCES archived paths to check
+    (likely files first: a backup or config file outranks an admin page).
+
+    Rows are [timestamp, original] or [timestamp, original, statuscode]. Every capture names a host, but only a
+    path the archive saw served (2xx) is worth checking; crawlers also record the 404s they provoke."""
+    hosts, references = set(), set()
+    for row in rows:
+        if not (isinstance(row, list) and len(row) in (2, 3) and all(isinstance(item, str) for item in row)):
+            continue
+        date, url = row[0], row[1]
+        if len(date) != 14 or not date.isascii() or not date.isdigit():
+            continue
+        try:
+            name = clean_domain(urlsplit(url).hostname or "")
+        except ValueError:
+            continue
+        if name and (name == root or name.endswith("." + root)):
+            hosts.add(name)
+        if len(row) == 3 and not row[2].startswith("2"):
+            continue
+        reference = archived_reference(url, root)
+        if reference:
+            references.add(reference)
+    ranked = sorted(references, key=lambda url: (not url.lower().endswith(ARCHIVE_FILES), url))
+    return {"hostnames": sorted(hosts)[:500], "url_references": ranked[:MAX_ARCHIVE_REFERENCES],
+            "archived_urls": len(rows)}
 
 
 class ProviderHTTPError(ValueError):

@@ -83,6 +83,9 @@ def assignment_noise(value):
 
 def classify(kind, value, window=""):
     """Return (classification, severity, remediation) for a detected secret."""
+    if kind == "session_cookie":
+        # A cookie set on an ordinary response is issued to every visitor; it is not a leaked secret.
+        return "issued_session", "info", ""
     for _, pattern in PUBLISHABLE:
         if pattern.fullmatch(value):
             return "public_client_key", "low", PUBLIC_REMEDIATION

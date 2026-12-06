@@ -71,7 +71,7 @@ class Tools:
                 raise outcome
             if callable(outcome):
                 outcome = outcome()
-            source = {"ioc": "ioc-enrich"}.get(tool, tool)
+            source = {"ioc": "ioc-enrich", "dns_records": "dns-records"}.get(tool, tool)
             return {"artifact": record(self.case, source, target, outcome, "ip" if tool == "ioc" else "domain"),
                     "findings": []}
         finally:
@@ -85,7 +85,10 @@ class Tools:
             return {"ioc-enrich": "ioc"}.get(source, source), seed
         if argv[0] == "probe":
             return "probe", argv[argv.index("--target") + 1]
-        return argv[argv.index("--tool") + 1], argv[argv.index("--target") + 1]
+        if "--tool" in argv:
+            return argv[argv.index("--tool") + 1], argv[argv.index("--target") + 1]
+        # Follow-up commands (dns-records, origin, verify...) carry the tool in the command name.
+        return argv[0].replace("-", "_"), argv[argv.index("--url" if "--url" in argv else "--target") + 1]
 
 
 class Planner:
@@ -212,6 +215,41 @@ def test_out_of_scope_addresses_are_listed_and_a_fully_refused_round_gets_one_mo
     assert "frontier exhausted" in result["stop_reason"] and result["rounds"] == 2
     summaries = [row["summary"] for row in activity(case)]
     assert "Re-planning round 1" in summaries
+
+
+def test_unexplored_steps_are_listed_and_an_empty_plan_gets_one_more_turn(case):
+    record(case, "dns", "www.example.test", {"record_type": "A", "answers": ["93.184.215.14"], "hostnames": []})
+    record(case, "probe", "www.example.test", {"host": "www.example.test", "http_status": 200,
+                                               "metadata_path": "/robots.txt",
+                                               "url_references": ["https://www.example.test/private/"]})
+    tools = Tools(case)
+    planner = Planner([[], [{"tool": "dns_records", "target": "example.test", "reason": "from UNEXPLORED"}], [], []])
+    result = sweep(case, planner, tools, mode="active")
+    first, nudged = planner.planner_payloads()[:2]
+    hints = {(hint["tool"], hint["target"]) for hint in first["unexplored"]}
+    assert hints == {("dns_records", "example.test"), ("exposures", "www.example.test"),
+                     ("verify", "https://www.example.test/private/")}
+    assert "empty_plan_last_turn" not in first and "UNEXPLORED lists valid steps" in nudged["empty_plan_last_turn"]
+    assert tools.calls == [("dns_records", "example.test")]  # the second turn's step ran
+    assert ("dns_records", "example.test") not in {(h["tool"], h["target"]) for h in planner.planner_payloads()[2]
+                                                   ["unexplored"]}
+    assert "frontier exhausted" in result["stop_reason"]
+    assert any(row["summary"].startswith("The planner proposed nothing while 3 valid step(s) never ran")
+               for row in activity(case))
+
+
+def test_origin_is_refused_until_the_probe_records_a_fingerprint(case):
+    record(case, "dns", "www.example.test", {"record_type": "A", "answers": ["104.16.1.1"], "hostnames": []})
+    tools = Tools(case, {("probe", "www.example.test"): {"host": "www.example.test", "certificate_sha256": "c" * 64}})
+    planner = Planner([[{"tool": "origin", "target": "www.example.test"}, {"tool": "probe", "target": "www.example.test"}],
+                       [{"tool": "origin", "target": "www.example.test"}], [], []])
+    sweep(case, planner, tools, mode="active")
+    assert tools.calls == [("probe", "www.example.test"), ("origin", "www.example.test")]
+    warnings = " | ".join(row["summary"] for row in activity(case) if row["kind"] == "warning")
+    assert "origin on www.example.test needs the host's certificate or favicon: probe it first" in warnings
+    leads = planner.planner_payloads()[0]["leads"]
+    assert any(lead["type"] == "cdn_fronted_host" and "probe the host first" in unwrap(lead["summary"])
+               for lead in leads)
 
 
 def test_a_planner_that_repeats_only_refused_steps_still_ends_the_sweep(case):
@@ -398,7 +436,7 @@ def test_passive_planner_payload_lists_only_usable_tools(case):
     payload = planner.planner_payloads()[0]
     names = {tool["name"] for tool in payload["tools"]}
     assert names == {"ct", "archive", "tenant", "ioc", "scan-github", "dnsx", "dnsx_all", "github_pivot",
-                     "takeover", "netblocks"}
+                     "takeover", "netblocks", "dns_records"}
     assert payload["unavailable_tools"]["nmap"] == "active tools need --mode active"
     assert payload["unavailable_tools"]["pdns"] == "set OTX_API_KEY"
     assert payload["authorized_scope"]["excluded"] == ["excluded.example.test"]
@@ -431,8 +469,8 @@ def test_cli_auto_runs_real_collectors_end_to_end(case, monkeypatch, capsys):
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [(0, 0, 0, "", ("1.1.1.1", 443))])
     monkeypatch.setattr(Network, "request", lambda self, host, address, method, path, **kw: (
         200, [], json.dumps([{"name_value": "www.example.test\napi.example.test"}]).encode()))
-    replies = iter([json.dumps([{"tool": "ct", "target": "example.test", "reason": "seed"}]), "[]"])
-    monkeypatch.setattr(reasoning, "invoke", lambda engine, payload: next(replies))
+    replies = iter([json.dumps([{"tool": "ct", "target": "example.test", "reason": "seed"}])])
+    monkeypatch.setattr(reasoning, "invoke", lambda engine, payload: next(replies, "[]"))
     assert ghostrecon.main(["--state-dir", str(case), "auto", "--seed", "example.test", "--no-analyze",
                             "--quiet"]) == 0
     summary = json.loads(capsys.readouterr().out)
@@ -502,14 +540,34 @@ def test_final_failures_are_never_retried_and_the_planner_sees_them(case):
     assert tools.calls == [("tenant", "example.test")]
 
 
-def test_rate_limited_pairs_get_one_retry_per_sweep(case):
+def test_rate_limited_pairs_wait_out_a_cooldown_and_get_three_tries(case, monkeypatch):
     from harness.recon import ProviderHTTPError
+    monkeypatch.setattr(sweep_engine, "RETRY_COOLDOWNS", (2, 2))
     tools = Tools(case, {("archive", "example.test"): ProviderHTTPError(429, "web.archive.org")})
-    planner = Planner([[{"tool": "archive", "target": "example.test"}]] * 4 + [[]])
-    sweep(case, planner, tools)
-    assert tools.calls == [("archive", "example.test")] * 2
-    assert planner.planner_payloads()[1]["failed"][0]["retry_allowed"] is True
-    assert planner.planner_payloads()[2]["failed"][0]["retry_allowed"] is False
+    planner = Planner([[{"tool": "archive", "target": "example.test"}]] * 20)
+    result = sweep(case, planner, tools)
+    assert tools.calls == [("archive", "example.test")] * 3
+    assert "frontier exhausted" in result["stop_reason"]
+    entries = [payload["failed"][0] for payload in planner.planner_payloads() if payload["failed"]]
+    cooling = [entry for entry in entries if "retry_after_seconds" in entry]
+    assert cooling and all(entry["retry_allowed"] is False for entry in cooling)
+    assert any(entry["retry_allowed"] is True for entry in entries)  # offered again once the wait was over
+    assert entries[-1]["retry_allowed"] is False and "retry_after_seconds" not in entries[-1]  # three tries, done
+    waits = [row["summary"] for row in activity(case) if row["summary"].startswith("Nothing else to run yet")]
+    assert waits and "archive on example.test to come off its rate limit" in waits[0]
+    # Waiting is not charged as a round: only the planning rounds that dispatched or ended the sweep count.
+    assert result["rounds"] == 4
+
+
+def test_a_cooldown_longer_than_the_wait_limit_ends_the_sweep_instead(case, monkeypatch):
+    from harness.recon import ProviderHTTPError
+    monkeypatch.setattr(sweep_engine, "RETRY_COOLDOWNS", (sweep_engine.MAX_COOLDOWN_WAIT + 600,))
+    tools = Tools(case, {("archive", "example.test"): ProviderHTTPError(429, "web.archive.org")})
+    planner = Planner([[{"tool": "archive", "target": "example.test"}]] * 5)
+    result = sweep(case, planner, tools)
+    assert tools.calls == [("archive", "example.test")]
+    assert "frontier exhausted" in result["stop_reason"]
+    assert planner.planner_payloads()[-1]["failed"][0]["retry_after_seconds"] > sweep_engine.MAX_COOLDOWN_WAIT
 
 
 def test_environment_failure_disables_the_tool_for_the_sweep(case, monkeypatch):
@@ -752,7 +810,8 @@ def test_an_exposure_is_confirmed_only_when_the_reviewer_agrees(case):
     assert any(text.startswith("Kept a 'shadow_it' exposure as a lead to check: a hostname alone") for text in summaries)
     assert any("1 reviewed and confirmed, 1 declined by the reviewer" in text for text in summaries)
     calls = SweepStore(case).rows("SELECT role FROM invocation_records ORDER BY id")
-    assert [call["role"] for call in calls] == ["planner", "analyzer", "reviewer", "planner"]
+    # The last planner turn is the one extra ask: the first [] left dns_records on the root unexplored.
+    assert [call["role"] for call in calls] == ["planner", "analyzer", "reviewer", "planner", "planner"]
 
 
 def test_a_failed_review_confirms_nothing_and_the_sweep_carries_on(case):

@@ -28,7 +28,9 @@ const plural = (count, word) => count + " " + word + (count === 1 ? "" : "s");
 function describe(finding, artifact, seed) {
   const facts = factsOf(artifact);
   let title = CATEGORY[finding.category] || words(finding.category);
-  if (finding.category === "leaked_credential" && artifact?.secret_type) {
+  if (finding.category === "leaked_credential" && artifact?.secret_type === "session_cookie") {
+    title = "Session cookie the site issues to visitors";
+  } else if (finding.category === "leaked_credential" && artifact?.secret_type) {
     title = (artifact.classification === "public_client_key" ? "Public client key" : "Leaked credential") + ": " +
       words(artifact.secret_type);
   }
