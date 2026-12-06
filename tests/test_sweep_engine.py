@@ -179,6 +179,38 @@ def test_active_tools_need_active_mode_and_case_scope(case):
     assert "probe" in {tool["name"] for tool in planner.planner_payloads()[0]["tools"]}
 
 
+def test_out_of_scope_addresses_are_listed_and_a_fully_refused_round_gets_one_more_turn(case):
+    # A host resolves to an address the domain rules do not cover (the aeglen.net stats server case).
+    record(case, "dns", "stats.example.test", {"record_type": "A", "answers": ["93.184.215.14"], "hostnames": []})
+    record(case, "ioc-enrich", "93.184.215.14", {"ip": "93.184.215.14", "ports": [80]}, kind="ip")
+    tools = Tools(case)
+    planner = Planner([
+        [{"tool": "probe", "target": "93.184.215.14"}, {"tool": "exposures", "target": "93.184.215.14"}],
+        [{"tool": "ct", "target": "example.test", "reason": "passive instead"}],
+        [],
+    ])
+    result = sweep(case, planner, tools, mode="active")
+    first, retry = planner.planner_payloads()[:2]
+    assert first["outside_active_scope"] == ["93.184.215.14"]
+    assert "rejected_last_turn" not in first
+    assert [row["target"] for row in retry["rejected_last_turn"]] == ["93.184.215.14", "93.184.215.14"]
+    assert "scope add 93.184.215.14" in retry["rejected_last_turn"][0]["reason"]
+    # The refused round did not end the sweep: the second turn's valid step ran.
+    assert tools.calls == [("ct", "example.test")]
+    assert "frontier exhausted" in result["stop_reason"] and result["rounds"] == 2
+    summaries = [row["summary"] for row in activity(case)]
+    assert "Re-planning round 1" in summaries
+
+
+def test_a_planner_that_repeats_only_refused_steps_still_ends_the_sweep(case):
+    tools = Tools(case)
+    refused = [{"tool": "nuclei", "target": "example.test"}]
+    planner = Planner([refused, refused, refused])
+    result = sweep(case, planner, tools)
+    assert tools.calls == [] and "frontier exhausted" in result["stop_reason"]
+    assert len(planner.planner_payloads()) == 2  # one retry, never a loop
+
+
 def test_cross_run_dedup_uses_sweep_history_and_recorded_pivots(case):
     record(case, "tenant", "example.test", {"host": "example.test", "tenant_id": "fixture"})
     tools = Tools(case, {("ct", "example.test"): ["www.example.test"]})
