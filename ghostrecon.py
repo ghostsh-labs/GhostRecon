@@ -17,7 +17,7 @@ import traceback
 from pathlib import Path
 
 from harness import (batch, brief, cases, followup, ioc_export, orgs, overlaps, pivots, planner_context,
-                     reasoning, run_delta, stix, sweep_engine)
+                     reasoning, run_delta, stix, sweep_engine, takeover)
 from harness.collectors import (active_probe, github_leaks, github_remote, infra_history, ioc_enrich, kali_runner,
                                 kali_wrappers, tenant_passive)
 from harness.recon import ACTIVE, DNS_TYPES, MAX_BYTES, PASSIVE, Network, clean_facts
@@ -69,6 +69,7 @@ QUESTIONS = {
     "exposures": "Which well-known configuration and metadata paths does this host expose?",
     "origin": "Is the server behind the CDN reachable directly?",
     "github-pivot": "What does the organization publish on GitHub, and do the repositories contain secrets?",
+    "takeover": "Does this host's CNAME point to an unclaimed third-party service (subdomain takeover)?",
 }
 
 
@@ -160,6 +161,10 @@ def register_parser():
                                  help="find a CDN-fronted host's origin; active mode confirms candidates by TLS")
     origin.add_argument("--target", required=True)
     origin.add_argument("--mode", choices=("passive", "active"), default="passive")
+    takeover_cmd = commands.add_parser("takeover", allow_abbrev=False,
+                                       help="check a host's CNAME for a dangling third-party service (takeover)")
+    takeover_cmd.add_argument("--target", required=True)
+    takeover_cmd.add_argument("--mode", choices=("passive", "active"), default="passive")
     org = commands.add_parser("github-pivot", allow_abbrev=False,
                               help="inventory an organization's public repositories, then scan them with trufflehog")
     org.add_argument("--org", required=True)
@@ -216,7 +221,8 @@ def register_parser():
     for command in ("collect", "scan-repo", "scan-github", "probe", "run", "report", "export-iocs",
                     "ingest-secrets", "ingest-intel", "infer", "status", "workspace", "layout", "overlaps",
                     "finding", "triage", "plan", "hash-artifact", "import-stix", "diff", "auto", "ask",
-                    "dnsx-all", "httpx-all", "probe-all", "verify", "exposures", "origin", "github-pivot"):
+                    "dnsx-all", "httpx-all", "probe-all", "verify", "exposures", "origin", "github-pivot",
+                    "takeover"):
         commands.choices[command].add_argument("--case", dest="case_slug", default=argparse.SUPPRESS)
     return parser
 
@@ -405,7 +411,7 @@ def run(args, db, directory):
 
 
 BATCH_COMMANDS = {"dnsx-all": "dnsx", "httpx-all": "httpx", "probe-all": "probe"}
-FOLLOWUP_COMMANDS = {"verify", "exposures", "origin", "github-pivot"}
+FOLLOWUP_COMMANDS = {"verify", "exposures", "origin", "github-pivot", "takeover"}
 VENDOR_ORGS = orgs.VENDOR_ORGS
 
 
@@ -444,7 +450,32 @@ def run_followup(args, catalog, slug, named, directory, scope_path):
         return run_exposures(args, catalog, slug, named, directory, scope)
     if args.command == "origin":
         return run_origin(args, catalog, slug, named, directory, scope)
+    if args.command == "takeover":
+        return run_takeover(args, catalog, slug, named, directory, scope)
     return run_github_pivot(args, catalog, slug, named, directory, scope)
+
+
+def run_takeover(args, catalog, slug, named, directory, scope):
+    host = endpoint(args.target)
+    if scrub(host) != host:
+        raise ValueError("Expected a non-credential host")
+    if scope.excluded(host):
+        raise ValueError("Seed is excluded by investigation scope")
+    # Takeover detection is pure DNS-over-HTTPS; it never contacts the host, so it runs passively.
+    network = Network(scope, "passive", rate_limit(directory))
+    facts, sha256, rows, platform = takeover.assess(network, host)
+
+    def write(db):
+        edge = pivot(db, "domain", host, "takeover", "passive")
+        recorded = observe(db, edge, platform, facts, sha256, rows)
+        findings = list(recorded["findings"])
+        if takeover.reportable(facts):
+            findings.append(db.finding(recorded["artifact"], "dangling_dns"))
+        return {"artifacts": [recorded["artifact"]], "findings": list(dict.fromkeys(findings)),
+                "host": host, "classification": facts.get("classification"),
+                "service": facts.get("service"), "cname_target": facts.get("cname_target")}
+
+    return record_case(catalog, slug, named, directory, write)
 
 
 def run_verify(args, catalog, slug, named, directory, scope):

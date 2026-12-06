@@ -297,6 +297,115 @@ def test_planner_receives_leads_and_lead_ids_are_validated(case):
     assert any("Ignored unknown lead_id 'not-a-lead'" in row["summary"] for row in rows)
 
 
+# takeover --------------------------------------------------------------------------------------
+
+def test_takeover_flags_a_dangling_cname_to_an_unclaimed_service(case, monkeypatch, capsys):
+    # www.example.test is a CNAME to a Heroku app that no longer resolves (NXDOMAIN).
+    web = Web(cnames={"www.example.test": "ghost-recon-demo.herokuapp.com"})
+    monkeypatch.setattr(Network, "request", web)
+    assert run(case, "takeover", "--target", "www.example.test") == 0
+    result = output(capsys)
+    assert result["classification"] == "dangling" and result["service"] == "Heroku"
+    assert result["cname_target"] == "ghost-recon-demo.herokuapp.com"
+    assert len(result["findings"]) == 1
+    db = Investigation(case)
+    assert next(iter(db.findings["findings"].values()))["category"] == "dangling_dns"
+    assert web.requests == []  # pure DNS: the host and the service are never contacted
+
+
+def test_takeover_treats_a_resolving_service_target_as_claimed(case, monkeypatch, capsys):
+    web = Web({"ghost-recon-demo.herokuapp.com": ["50.19.1.1"]},
+              cnames={"www.example.test": "ghost-recon-demo.herokuapp.com"})
+    monkeypatch.setattr(Network, "request", web)
+    assert run(case, "takeover", "--target", "www.example.test") == 0
+    result = output(capsys)
+    assert result["classification"] == "claimed" and result["findings"] == []
+
+
+def test_takeover_flags_a_fingerprint_service_for_manual_review_without_a_finding(case, monkeypatch, capsys):
+    # GitHub Pages keeps resolving even when the account is released, so DNS alone cannot confirm it.
+    web = Web({"acme-docs.github.io": ["185.199.108.153"]},
+              cnames={"www.example.test": "acme-docs.github.io"})
+    monkeypatch.setattr(Network, "request", web)
+    assert run(case, "takeover", "--target", "www.example.test") == 0
+    result = output(capsys)
+    assert result["classification"] == "review" and result["service"] == "GitHub Pages"
+    assert result["findings"] == []
+
+
+def test_takeover_ignores_a_cname_to_an_ordinary_host(case, monkeypatch, capsys):
+    web = Web({"edge.example.test": ["93.184.215.14"]}, cnames={"www.example.test": "edge.example.test"})
+    monkeypatch.setattr(Network, "request", web)
+    assert run(case, "takeover", "--target", "www.example.test") == 0
+    result = output(capsys)
+    assert result["classification"] == "none" and result["findings"] == []
+
+
+class StatusWeb(Web):
+    """Web whose DoH answer for chosen names is a fixed status with no rows (0 = NODATA, 2 = SERVFAIL)."""
+
+    def __init__(self, statuses, **kwargs):
+        super().__init__(**kwargs)
+        self.statuses = statuses
+
+    def __call__(self, host, address, method, path, **kwargs):
+        if host == "dns.google":
+            name = parse_qs(urlsplit(path).query)["name"][0].rstrip(".")
+            if name in self.statuses:
+                return 200, [], json.dumps({"Status": self.statuses[name], "Answer": []}).encode()
+        return super().__call__(host, address, method, path, **kwargs)
+
+
+def test_takeover_only_calls_nxdomain_dangling_not_a_name_without_an_address(case, monkeypatch, capsys):
+    # The Heroku name exists (NOERROR) but has no A/AAAA record: odd, but not proof it is unclaimed.
+    web = StatusWeb({"ghost-recon-demo.herokuapp.com": 0}, cnames={"www.example.test": "ghost-recon-demo.herokuapp.com"})
+    monkeypatch.setattr(Network, "request", web)
+    assert run(case, "takeover", "--target", "www.example.test") == 0
+    result = output(capsys)
+    assert result["classification"] == "review" and result["findings"] == []
+
+
+def test_takeover_fails_instead_of_guessing_when_the_service_lookup_errors(case, monkeypatch, capsys):
+    web = StatusWeb({"ghost-recon-demo.herokuapp.com": 2}, cnames={"www.example.test": "ghost-recon-demo.herokuapp.com"})
+    monkeypatch.setattr(Network, "request", web)
+    assert run(case, "takeover", "--target", "www.example.test") == 1
+    assert "DNS provider returned an error" in capsys.readouterr().err
+    db = Investigation(case)
+    assert db.findings["findings"] == {} and db.planner["artifacts"] == {}
+
+
+def test_takeover_refuses_an_excluded_host_before_any_lookup(case, monkeypatch, capsys):
+    web = Web()
+    monkeypatch.setattr(Network, "request", web)
+    assert run(case, "takeover", "--target", "excluded.example.test") == 1
+    assert "excluded by investigation scope" in capsys.readouterr().err and web.requests == []
+
+
+# dangling-CNAME and ASN leads -------------------------------------------------------------------
+
+def test_dangling_cname_and_asn_leads_are_surfaced_to_the_planner(case):
+    record(case, "dns", "legacy.example.test",
+           {"host": "legacy.example.test", "record_type": "A", "answers": [],
+            "hostnames": ["old-app.herokuapp.com"]}, mode="passive")
+    record(case, "ioc-enrich", "203.0.113.10",
+           {"ip": "203.0.113.10", "asn": "AS64500", "holder": "ACME-CORP example registrar"},
+           kind="ip", mode="passive")
+    record(case, "ioc-enrich", "203.0.113.20",
+           {"ip": "203.0.113.20", "asn": "AS16509", "holder": "AMAZON-02"}, kind="ip", mode="passive")
+    record(case, "ioc-enrich", "203.0.113.30",
+           {"ip": "203.0.113.30", "asn": "AS99999", "holder": "CLOUDFLARENET-EU"}, kind="ip", mode="passive")
+    # A page that loads a script from Netlify is not a CNAME to Netlify.
+    record(case, "probe", "www.example.test", {"host": "www.example.test", "hostnames": ["widgets.netlify.app"]})
+    db = Investigation(case)
+    leads = sweep_engine.collect_leads(db, "example.test", set(), set())
+    by_type = {lead["type"]: lead for lead in leads}
+    assert by_type["dangling_cname"]["target"] == "legacy.example.test"
+    assert [lead["target"] for lead in leads if lead["type"] == "dangling_cname"] == ["legacy.example.test"]
+    # Shared hosting is never a netblocks lead, and an ASN alone is not an asset a sweep may enumerate.
+    assert [lead["target"] for lead in leads if lead["type"] == "asn_reference"] == ["AS64500"]
+    assert sweep_engine.collect_assets(db, "example.test")["asn"] == []
+
+
 def test_analyst_confirmation_requires_a_verbatim_excerpt_from_stored_evidence(case):
     facts = {"host": "www.example.test", "path": "/swagger.json", "preview": '{"swagger":"2.0","info":{}}'}
 

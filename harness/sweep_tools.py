@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 from .collectors import kali_runner
 
-KINDS = ("domain", "ip", "github_org", "repository", "url")
+KINDS = ("domain", "ip", "github_org", "repository", "url", "asn")
 # Batch tools check every unchecked host in one dispatch; their target is always the root domain.
 BATCH = {"dnsx_all": "dnsx", "httpx_all": "httpx", "probe_all": "probe"}
 
@@ -52,6 +52,10 @@ class SweepTool:
             return ["verify", "--url", target, "--mode", "active"]
         if name in {"exposures", "origin"}:
             return [name, "--target", target, "--mode", "active"]
+        if name == "takeover":
+            return ["takeover", "--target", target, "--mode", "passive"]
+        if name == "netblocks":
+            return ["run", "--source", "bgp", "--kind", "asn", "--seed", target]
         if name == "github_pivot":
             return ["github-pivot", "--org", target, *(["--root", root_domain] if root_domain else [])]
         mode = ["--mode", "active"] if self.tier == "active" else []
@@ -99,6 +103,10 @@ TOOLS = {tool.name: tool for tool in (
               "host's SNI."),
     SweepTool("github_pivot", "passive", ("github_org",), "Inventory an organization's public repositories, then "
               "scan up to 5 with trufflehog if installed."),
+    SweepTool("takeover", "passive", ("domain",), "Check a host's CNAME chain for a dangling pointer to an "
+              "unclaimed third-party service (subdomain takeover). Pure DNS; never contacts the host or service."),
+    SweepTool("netblocks", "passive", ("asn",), "Announced IP prefixes (netblocks) of an ASN registered to the "
+              "target, from RIPEstat. Surfaces owned ranges that may host assets outside a CDN; never scans them."),
     SweepTool("dnsx_all", "passive", ("domain",), "Resolve EVERY unchecked discovered host under the root domain "
               "in one dispatch. Target: the root domain."),
     SweepTool("httpx_all", "active", ("domain",), "HTTPS-fingerprint EVERY unchecked in-scope host in one dispatch "

@@ -7,7 +7,7 @@ import time
 import pytest
 
 import ghostrecon
-from harness import reasoning, sweep_engine, sweep_tools
+from harness import reasoning, sweep_engine, sweep_tools, takeover
 from harness.collectors import kali_runner
 from harness.recon import Network
 from harness.scope import Scope
@@ -327,12 +327,34 @@ def test_prompts_and_tool_registry_stay_recon_only():
         assert "bug-bounty" not in text.lower() and "proof of concept" not in text.lower()
 
 
+def test_target_kind_recognizes_asn():
+    assert sweep_engine.target_kind("AS13335") == ("asn", "AS13335")
+    assert sweep_engine.target_kind("as65000") == ("asn", "AS65000")
+    assert sweep_engine.target_kind("AS0") == (None, None)  # ASN 0 is invalid
+
+
+def test_takeover_and_netblocks_tool_commands():
+    assert sweep_tools.TOOLS["takeover"].command("sub.example.test", "example.test") == [
+        "takeover", "--target", "sub.example.test", "--mode", "passive"]
+    assert sweep_tools.TOOLS["netblocks"].command("AS13335", "example.test") == [
+        "run", "--source", "bgp", "--kind", "asn", "--seed", "AS13335"]
+
+
+def test_takeover_service_classification():
+    assert takeover.service_for("x.herokuapp.com") == ("Heroku", "nxdomain")
+    assert takeover.service_for("docs.github.io") == ("GitHub Pages", "fingerprint")
+    assert takeover.service_for("bucket.s3-website-us-east-1.amazonaws.com") == ("AWS S3 website", "fingerprint")
+    assert takeover.service_for("www.example.com") == (None, None)
+    assert takeover.service_for("notgithub.io") == (None, None)  # the leading dot guards look-alikes
+
+
 def test_passive_planner_payload_lists_only_usable_tools(case):
     planner = Planner([[]])
     sweep(case, planner, Tools(case))
     payload = planner.planner_payloads()[0]
     names = {tool["name"] for tool in payload["tools"]}
-    assert names == {"ct", "archive", "tenant", "ioc", "scan-github", "dnsx", "dnsx_all", "github_pivot"}
+    assert names == {"ct", "archive", "tenant", "ioc", "scan-github", "dnsx", "dnsx_all", "github_pivot",
+                     "takeover", "netblocks"}
     assert payload["unavailable_tools"]["nmap"] == "active tools need --mode active"
     assert payload["unavailable_tools"]["pdns"] == "set OTX_API_KEY"
     assert payload["authorized_scope"]["excluded"] == ["excluded.example.test"]
