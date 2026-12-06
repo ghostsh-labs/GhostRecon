@@ -56,13 +56,13 @@ def test_case_canvas_drag_reload_and_overlap_panel(tmp_path):
                 page.on("pageerror", lambda error: errors.append(str(error)))
                 page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
                 page.goto(host + "/?case=campaign")
-                seed = page.locator('[data-kind="SEED"]')
+                seed = page.locator('[data-kind="HOST"]')
                 seed.wait_for()
                 colors = page.evaluate("""() => ({
                     background: getComputedStyle(document.body).backgroundColor,
                     canvas: getComputedStyle(document.querySelector("#graph")).backgroundColor,
                     chrome: getComputedStyle(document.querySelector(".top")).backgroundColor,
-                    card: getComputedStyle(document.querySelector(".graph-node")).backgroundColor,
+                    card: getComputedStyle(document.querySelector('.graph-node[data-kind="CONFIRMED"]')).backgroundColor,
                     accent: getComputedStyle(document.querySelector(".brand-symbol")).color,
                     legacy: Array.from(document.querySelectorAll("body *"), element =>
                         getComputedStyle(element).backgroundColor).filter(color =>
@@ -98,17 +98,27 @@ def test_case_canvas_drag_reload_and_overlap_panel(tmp_path):
                 page.reload()
                 playwright.expect(run_status).to_have_text(re.compile("Failed.*valid seed"))
                 seed.wait_for()
-                assert page.locator('[data-kind="OVERLAP"]').count() == 1
+                # The asset box: the domain, opened (small graphs show their whole lineage), as the root.
+                assert seed.locator(".node-kind").inner_text() == "DOMAIN"
+                assert seed.locator(".node-title").inner_text() == "example.test"
+                assert seed.get_attribute("data-root") == "true"
                 assert page.locator("#overlap-count").inner_text() == "1"
-                assert page.locator(".flow-label").all_text_contents() == ["spawns", "yields", "overlaps_with"]
+                # Overlap boxes are only built once shown, and edges carry no label pills.
+                assert page.locator('[data-kind="OVERLAP"]').count() == 0
+                assert page.locator(".flow-label").count() == 0
+                assert page.locator(".flow-edge").evaluate_all("(edges) => edges.map(e => e.dataset.type)") == [
+                    "spawns", "yields"]
                 confirmed = page.locator('[data-kind="CONFIRMED"]')
                 assert confirmed.locator(".node-new").inner_text() == "NEW"
                 assert confirmed.locator(".node-header .node-kind").inner_text() == "CONFIRMED"
                 assert confirmed.locator(".node-body .node-title").inner_text() == "cdn.example.test"
                 assert confirmed.locator(".node-footer").inner_text().startswith("sha256:")
                 assert confirmed.locator(".node-port").count() == 2
+                intent = page.locator('[data-kind="INTENT"]')
                 page.get_by_role("button", name="New", exact=True).click()
-                assert seed.evaluate("(box) => box.classList.contains('dimmed')")
+                # An asset stays lit when any of its evidence matches the filter; the pivot itself dims.
+                assert not seed.evaluate("(box) => box.classList.contains('dimmed')")
+                assert intent.evaluate("(box) => box.classList.contains('dimmed')")
                 assert not confirmed.evaluate("(box) => box.classList.contains('dimmed')")
                 # Overlaps are hidden by default, so the overlaps_with edge starts collapsed (2 of 3 shown).
                 assert not page.locator('[data-kind="OVERLAP"]').first.is_visible()
@@ -120,13 +130,19 @@ def test_case_canvas_drag_reload_and_overlap_panel(tmp_path):
                 page.get_by_role("button", name="All", exact=True).click()
                 assert not page.locator('[data-kind="OVERLAP"]').first.is_visible()
                 page.locator("#graph-search").fill("absent-fixture")
-                assert page.locator(".graph-node.dimmed").count() == 4
+                assert page.locator(".graph-node:not([hidden]).dimmed").count() == 3
+                page.locator("#graph-search").fill("cdn.example")  # matches evidence inside the asset
+                assert not seed.evaluate("(box) => box.classList.contains('dimmed')")
                 page.locator("#graph-search").fill("")
-                intent = page.locator('[data-kind="INTENT"]')
                 intent.get_by_role("button", name="Collapse children").click()
                 assert not confirmed.is_visible()
                 assert intent.locator(".node-count").inner_text() == "+1 hidden"
                 intent.get_by_role("button", name="Expand children").click()
+                assert confirmed.is_visible()
+                seed.get_by_role("button", name="Hide evidence").click()
+                assert not intent.is_visible() and not confirmed.is_visible()
+                assert seed.locator(".node-footer").inner_text() == "1 record"
+                seed.get_by_role("button", name="Show evidence").click()
                 assert confirmed.is_visible()
 
                 line = page.locator(".flow-line").first

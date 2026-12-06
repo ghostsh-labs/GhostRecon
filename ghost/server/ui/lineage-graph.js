@@ -1,12 +1,25 @@
 
 const NS = "http://www.w3.org/2000/svg";
-const WIDTH = 224;
-const HEIGHT = 120;
+const WIDTH = 232;
+const HEIGHT = 76;
 const GRID_SIZE = 22;
-const COLUMN = 314; // horizontal step between tree depths
-const ROW = 148; // vertical step between leaves
-const FOLD_ABOVE = 40; // larger graphs open with quiet host branches folded
-const FOLD_BRANCH = 12; // a source branch this large (e.g. ct returning hundreds) opens folded
+const COLUMN = 268; // horizontal step between tree depths
+const ROW = 88; // vertical step between rows inside one block
+const BLOCK_GAP = 14; // extra space between asset blocks stacked in one column
+const COLUMN_GAP = 64; // extra space between wrapped columns
+const FOLD_ABOVE = 40; // larger graphs open as an asset map with every asset's evidence folded
+const FOLD_BRANCH = 12; // inside an opened asset, a source branch this large starts folded
+const READABLE = .68; // an automatic view never opens smaller than this; Fit can go further
+const OPEN_ZOOM = .85; // zoom for the automatic view when the whole map would be unreadable
+const FAR = .5; // below this zoom, boxes switch to a large-title overview style
+const MIN_ZOOM = .05;
+const TIERS = ["high", "medium", "low", "info"];
+const TIER_LABEL = {high: "high", medium: "med", low: "low"};
+const ASSET_LABEL = {domain: "DOMAIN", ip: "IP", organization: "ORG", github_org: "ORG", github_user: "USER",
+  repository: "REPO", asn: "ASN", email: "EMAIL", ioc: "IOC", case: "CASE", artifact_file: "FILE"};
+const FOLDING = new Set(["spawns", "yields", "overlaps_with"]); // links that fold away with their parent
+const memory = new Map(); // per case: view, explicit folds and selection survive the refreshes a sweep triggers
+let lastCase;
 
 export function node(tag, text) {
   const element = document.createElement(tag);
@@ -20,52 +33,237 @@ function svg(tag, attrs = {}) {
   return element;
 }
 
+function push(map, key, value) {
+  if (!map.has(key)) map.set(key, []);
+  map.get(key).push(value);
+}
+
+const factsOf = item => item?.facts && typeof item.facts === "object" && !Array.isArray(item.facts) ? item.facts : {};
+const plural = (count, word) => count + " " + word + (count === 1 ? "" : "s");
+const strings = value => Array.isArray(value) ? value.filter(item => typeof item === "string") : [];
+
+// The asset a seed describes: a URL belongs to its host, everything else is its own value.
+function assetKey(seed) {
+  if (seed.kind === "url") {
+    try {
+      const host = new URL(seed.value).hostname.replace(/^\[|\]$/g, "").toLowerCase();
+      if (host) return [/^[\d.]+$/.test(host) || host.includes(":") ? "ip" : "domain", host];
+    } catch {
+      // Not a parseable URL: keep it as its own asset.
+    }
+  }
+  return [seed.kind, seed.value];
+}
+
+function addressesIn(facts) {
+  const found = [];
+  if (typeof facts.address === "string") found.push(facts.address);
+  if (typeof facts.ip === "string") found.push(facts.ip);
+  if (["A", "AAAA"].includes(facts.record_type)) found.push(...strings(facts.answers));
+  found.push(...strings(facts.a), ...strings(facts.aaaa));
+  for (const row of Array.isArray(facts.observations) ? facts.observations : []) {
+    if (typeof row?.address === "string") found.push(row.address);
+  }
+  return found;
+}
+
+// How much a finding matters on the map. Normal server behaviour (session cookies) and unchecked page references
+// are informational, so they never colour an asset; a leaked private credential or dangling DNS is high.
+function findingTier(finding, artifact) {
+  if (["false_positive", "remediated"].includes(finding.status)) return "";
+  switch (finding.category) {
+    case "dangling_dns":
+    case "exposed_storage":
+      return "high";
+    case "leaked_credential":
+      if (artifact?.secret_type === "session_cookie") return "info";
+      if (artifact?.classification === "public_client_key" || artifact?.secret_type === "credential_assignment") return "low";
+      return "high";
+    case "exposed_service": {
+      if (artifact?.relationship === "published_endpoint_reference") return "info";
+      const severity = factsOf(artifact).severity;
+      return TIERS.includes(severity) ? severity : "medium";
+    }
+    case "shadow_it":
+      return "medium";
+    default:
+      return "low";
+  }
+}
+
 function graphData(state, overlaps, caseName) {
+  const planner = state.planner;
   const cards = new Map();
   const links = [];
-  // Positions come from the tree layout in renderGraph; a saved (dragged) position pins a box.
-  function add(id, kind, title, meta, detail, lane, digest) {
+  function add(id, kind, title, meta, detail, digest) {
     const saved = state.layout?.[id];
-    cards.set(id, {id, kind, title, meta, detail, digest, x: GRID_SIZE, y: GRID_SIZE, pinned: Boolean(saved), ...saved});
+    const card = {id, kind, title: String(title ?? ""), meta, detail, digest, x: GRID_SIZE, y: GRID_SIZE,
+      pinned: Boolean(saved), ...saved};
+    cards.set(id, card);
+    return card;
   }
-  const planner = state.planner;
-  for (const [id, item] of Object.entries(planner.seeds)) add(id, "SEED", item.value, item.kind, item, 0);
+
+  // Assets: one box per domain, IP, organization... An IP seed joins the one domain that resolved to it; a shared
+  // address (a CDN edge serving many hosts) keeps its own box.
+  const groups = new Map();
+  const group = (kind, value) => {
+    const name = kind + " " + value;
+    if (!groups.has(name)) groups.set(name, {kind, value, seeds: []});
+    return groups.get(name);
+  };
+  const deferred = [];
+  for (const [id, seed] of Object.entries(planner.seeds)) {
+    const [kind, value] = assetKey(seed);
+    if (kind === "ip") deferred.push([id, seed, value]);
+    else group(kind, value).seeds.push([id, seed]);
+  }
+  const seedOfPivot = new Map(Object.entries(planner.pivots).map(([id, pivot]) => [id, pivot.seed]));
+  const seedAddresses = new Map();
+  for (const artifact of Object.values(planner.artifacts)) {
+    const seedId = seedOfPivot.get(artifact.pivot);
+    if (seedId) for (const value of addressesIn(factsOf(artifact))) push(seedAddresses, seedId, value);
+  }
+  const owners = new Map();
+  for (const entry of groups.values()) {
+    if (entry.kind !== "domain") continue;
+    for (const [id] of entry.seeds) {
+      for (const value of seedAddresses.get(id) || []) {
+        if (!owners.has(value)) owners.set(value, new Set());
+        owners.get(value).add(entry);
+      }
+    }
+  }
+  for (const [id, seed, value] of deferred) {
+    const owner = owners.get(value);
+    (owner?.size === 1 ? [...owner][0] : group("ip", value)).seeds.push([id, seed]);
+  }
+  const hostOf = new Map();
+  for (const entry of groups.values()) {
+    // Saved positions are keyed by 64-hex ids, so the box reuses the id of its own domain/IP seed.
+    const native = entry.seeds.filter(([, seed]) => seed.kind === entry.kind).map(([id]) => id).sort();
+    const id = native[0] || entry.seeds.map(([seedId]) => seedId).sort()[0];
+    const card = add(id, "HOST", entry.value, "", {asset_kind: entry.kind, value: entry.value,
+      seeds: entry.seeds.map(([seedId, seed]) => ({id: seedId, ...seed}))}, "");
+    card.asset = ASSET_LABEL[entry.kind] || entry.kind.toUpperCase();
+    for (const [seedId] of entry.seeds) hostOf.set(seedId, id);
+  }
+
+  // Evidence lineage: asset -> pivot -> artifact -> exposure / overlap.
   for (const [id, item] of Object.entries(planner.pivots)) {
     const intent = planner.intent_updates?.[id] || item.intent;
-    add(id, "INTENT", intent, item.source + " · " + item.mode.toUpperCase(), {...item, intent}, 1);
-    links.push([item.seed, id, "spawns"]);
+    add(id, "INTENT", intent, item.source + " · " + item.mode.toUpperCase(), {...item, intent});
+    if (hostOf.has(item.seed)) links.push([hostOf.get(item.seed), id, "spawns"]);
   }
   for (const [id, item] of Object.entries(planner.artifacts)) {
     const facts = item.facts || {};
     const title = item.masked_preview || facts.tenant_id || facts.indicators?.[0]?.value ||
-      (facts.favicon_mmh3 !== undefined ? "Favicon " + facts.favicon_mmh3 : "") || facts.host || facts.ip || facts.url_reference ||
-      facts.hostnames?.[0] || (Array.isArray(facts) && typeof facts[0] === "string" ? facts[0] : "") ||
+      (facts.favicon_mmh3 !== undefined ? "Favicon " + facts.favicon_mmh3 : "") || facts.path || facts.script_path ||
+      facts.metadata_path && facts.host && facts.metadata_path !== "/" && facts.host + facts.metadata_path ||
+      facts.host || facts.ip || facts.url || facts.url_reference || facts.hostnames?.[0] ||
+      (Array.isArray(facts) && typeof facts[0] === "string" ? facts[0] : "") ||
       item.relationship || item.source_platform || "Analyst correlation";
     const detail = [item.source_platform || planner.pivots[item.pivot]?.source,
       facts.asn, Number.isInteger(facts.http_status) ? "HTTP " + facts.http_status : "",
       Array.isArray(facts.ports) && facts.ports.length ? facts.ports.length + " ports" : ""].filter(Boolean);
-    add(id, item.confidence.toUpperCase(), title, detail.join(" · ") || "Analyst inference",
-      item, 2, item.sha256_of_evidence);
+    add(id, item.confidence.toUpperCase(), title, detail.join(" · ") || "Analyst inference", item,
+      item.sha256_of_evidence);
     links.push([item.pivot, id, "yields"]);
     if (item.related) links.push([item.related, id, "resolves_to"]);
   }
   for (const [id, item] of Object.entries(state.findings)) {
-    add(id, "EXPOSURE", item.category.replaceAll("_", " "), item.status.replaceAll("_", " "), item, 3,
-      planner.artifacts[item.artifact]?.sha256_of_evidence);
+    const artifact = planner.artifacts[item.artifact];
+    const card = add(id, "EXPOSURE", item.category.replaceAll("_", " "), item.status.replaceAll("_", " "), item,
+      artifact?.sha256_of_evidence);
+    card.level = findingTier(item, artifact);
     links.push([item.artifact, id, "yields"]);
   }
   for (const item of overlaps) {
     const left = item.left_case === state.case_slug;
     const other = left ? item.right_case : item.left_case;
-    add(item.id, "OVERLAP", item.indicator_value, caseName(other), item, 3,
+    add(item.id, "OVERLAP", item.indicator_value, caseName(other), item,
       left ? item.left_evidence_sha256 : item.right_evidence_sha256);
     links.push([left ? item.left_artifact : item.right_artifact, item.id, "overlaps_with"]);
   }
-  return {cards, links};
+
+  // Domain structure. Direct subdomains of a top-level domain lay out as their own blocks (a wrapped map instead
+  // of one tall column); deeper names nest under the host they belong to.
+  const hosts = [...cards.values()].filter(card => card.kind === "HOST");
+  const domains = new Map(hosts.filter(card => card.detail.asset_kind === "domain").map(card => [card.title, card]));
+  const ancestor = name => {
+    const labels = name.split(".");
+    for (let index = 1; index < labels.length - 1; index++) {
+      const found = domains.get(labels.slice(index).join("."));
+      if (found) return found;
+    }
+    return null;
+  };
+  for (const card of domains.values()) {
+    const parent = ancestor(card.title);
+    card.topLevel = !parent;
+    if (parent && ancestor(parent.title)) links.push([parent.id, card.id, "contains"]);
+  }
+
+  // What each asset box says about its evidence without opening it.
+  const pivotsOf = new Map();
+  for (const [id, pivot] of Object.entries(planner.pivots)) if (hostOf.has(pivot.seed)) push(pivotsOf, hostOf.get(pivot.seed), [id, pivot]);
+  const artifactsOf = new Map();
+  for (const [id, artifact] of Object.entries(planner.artifacts)) push(artifactsOf, artifact.pivot, [id, artifact]);
+  const findingsOf = new Map();
+  for (const [id, finding] of Object.entries(state.findings)) push(findingsOf, finding.artifact, [id, finding]);
+  for (const card of hosts) {
+    const addresses = new Set(), tech = new Set(), found = [];
+    const counts = {high: 0, medium: 0, low: 0, info: 0};
+    let status = null, rank = 9, title = "", ports = 0, evidence = 0, records = 0, fresh = false;
+    const sources = pivotsOf.get(card.id) || [];
+    for (const [pivotId, pivot] of sources) {
+      for (const [artifactId, artifact] of artifactsOf.get(pivotId) || []) {
+        evidence += 1;
+        fresh ||= Boolean(artifact.is_new);
+        if (Array.isArray(artifact.facts)) records += artifact.facts.length;
+        const facts = factsOf(artifact);
+        for (const value of addressesIn(facts)) addresses.add(value);
+        // HTTP status: the probe's root page wins, then the HEAD fingerprint, then an httpx observation.
+        const consider = (level, value) => {
+          if (Number.isInteger(value) && level < rank) [rank, status] = [level, value];
+        };
+        if (facts.metadata_path === "/") consider(0, facts.http_status);
+        if (pivot.source === "headers") consider(1, facts.http_status);
+        for (const row of Array.isArray(facts.observations) ? facts.observations : []) {
+          consider(2, row?.http_status);
+          for (const value of strings(row?.technologies)) tech.add(value);
+        }
+        for (const value of strings(facts.technologies)) tech.add(value);
+        if (facts.metadata_path === "/" && typeof facts.title === "string" && facts.title) title = facts.title;
+        if (Array.isArray(facts.ports)) ports = Math.max(ports, facts.ports.length);
+        for (const [findingId, finding] of findingsOf.get(artifactId) || []) {
+          fresh ||= Boolean(finding.is_new);
+          const level = findingTier(finding, artifact);
+          if (!level) continue;
+          counts[level] += 1;
+          found.push({id: findingId, level, category: finding.category, status: finding.status});
+        }
+      }
+    }
+    found.sort((left, right) => TIERS.indexOf(left.level) - TIERS.indexOf(right.level));
+    const list = [...addresses];
+    const technologies = [...tech].slice(0, 6);
+    card.counts = counts;
+    card.severity = ["high", "medium", "low"].find(level => counts[level]) || "";
+    card.meta = [list.length ? list[0] + (list.length > 1 ? " +" + (list.length - 1) : "") : "",
+      status !== null ? "HTTP " + status : "", technologies.slice(0, 2).join(", "), ports ? plural(ports, "port") : "",
+      !list.length && status === null && records ? records + (records === 1 ? " list entry" : " list entries") : ""]
+      .filter(Boolean).join(" · ") ||
+      (evidence ? plural(evidence, "evidence record") : "No evidence yet");
+    Object.assign(card.detail, {addresses: list, http_status: status, technologies, title, ports, evidence,
+      sources: sources.length, findings: found, is_new: fresh});
+  }
+  return {cards, links, hostOf};
 }
 
 export function renderGraph(container, state, overlaps, caseName, save, controls) {
-  const {cards, links} = graphData(state, overlaps, caseName);
+  const {cards, links, hostOf} = graphData(state, overlaps, caseName);
+  const key = state.case_slug || "legacy";
+  const past = memory.get(key);
   const grid = node("div");
   grid.className = "graph-grid";
   const world = node("div");
@@ -81,120 +279,391 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
   edges.append(defs);
   world.append(edges);
   container.replaceChildren(grid, world);
-  controls.summary.textContent = cards.size + " nodes · " + links.length + " connections";
-  controls.inspector.replaceChildren(node("p", "Select a box to inspect its evidence."));
-  controls.fit.disabled = !cards.size;
-  controls.reset.disabled = !cards.size;
-  controls.zoomIn.disabled = !cards.size;
-  controls.zoomOut.disabled = !cards.size;
+  // A refresh keeps whatever the inspector shows (a selection, a transcript); a new case starts clean.
+  if (lastCase !== key) controls.inspector.replaceChildren(node("p", "Select a box to inspect its evidence."));
+  lastCase = key;
+  for (const control of [controls.fit, controls.reset, controls.zoomIn, controls.zoomOut]) control.disabled = !cards.size;
   if (!cards.size) {
     const empty = node("p", "Run a pivot or import evidence to start the graph.");
     empty.className = "graph-empty";
     container.append(empty);
   }
 
-  let selected;
-  let view = {x: 0, y: 0, zoom: 1};
+  let touched = Boolean(past?.touched); // once the operator pans, zooms, folds or selects, refreshes keep the view
+  const view = touched ? {...past.view} : {x: 0, y: 0, zoom: 1};
+  const toggled = new Map(past?.toggled || []); // explicit open/closed state per asset or source box
+  let selected = past?.selected ? cards.get(past.selected) : undefined;
   let activity;
   let hover;
   let frame = 0;
-  let minimumZoom = .15;
+  let shown = new Set();
   const buttons = [...controls.filters.querySelectorAll("button[data-filter]")];
   let kind = buttons.find(button => button.getAttribute("aria-pressed") === "true")?.dataset.filter || "";
-  const connections = new Map();
-  const children = new Map();
-  const collapsed = new Set();
   const flow = [];
+  const connections = new Map();
+  const folding = new Map(); // parent -> children that fold away with it
+  const structure = new Map(); // host -> nested hosts, always shown
+  const foldParent = new Map();
+  const hasParent = new Set();
+  for (const [from, to, type] of links) {
+    if (!cards.has(from) || !cards.has(to)) continue;
+    const edge = {from: cards.get(from), to: cards.get(to), type};
+    flow.push(edge);
+    if (type === "contains") push(structure, from, to);
+    if (FOLDING.has(type)) {
+      push(folding, from, to);
+      foldParent.set(to, from);
+    }
+    if (type !== "resolves_to") hasParent.add(to);
+    push(connections, from, edge);
+    push(connections, to, edge);
+  }
+  function descendants(id) {
+    const seen = new Set();
+    const pending = [...(folding.get(id) || [])];
+    while (pending.length) {
+      const candidate = pending.pop();
+      if (seen.has(candidate)) continue;
+      seen.add(candidate);
+      pending.push(...(folding.get(candidate) || []));
+    }
+    return seen;
+  }
+  const small = cards.size <= FOLD_ABOVE;
+  const foldFirst = new Set();
+  const evidenceOf = new Map();
+  for (const card of cards.values()) {
+    if (card.kind === "HOST") evidenceOf.set(card.id, [...descendants(card.id)].map(id => cards.get(id)));
+    if (small || card.kind !== "INTENT" || !folding.has(card.id)) continue;
+    // A big source branch (a probe with a dozen bundles, a wide exposure check) opens folded unless it led to an
+    // exposure that matters.
+    const kids = [...descendants(card.id)].map(id => cards.get(id));
+    if (kids.length >= FOLD_BRANCH && !kids.some(item => item.kind === "EXPOSURE" && item.level && item.level !== "info")) {
+      foldFirst.add(card.id);
+    }
+  }
+  const isOpen = id => toggled.has(id) ? toggled.get(id) : cards.get(id).kind === "HOST" ? small : !foldFirst.has(id);
+  const rank = card => card.kind !== "HOST" ? 7 : card.topLevel ? 0 : card.detail.asset_kind !== "domain" ? 5
+    : {high: 1, medium: 2, low: 3}[card.severity] || 4;
+  const roots = [...cards.values()].filter(card => !hasParent.has(card.id)).sort((left, right) =>
+    rank(left) - rank(right) || (rank(left) === 0 ? right.detail.evidence - left.detail.evidence : 0) ||
+    left.title.localeCompare(right.title)).map(card => card.id);
+
+  const remember = () => memory.set(key, {view: {...view}, touched, toggled: [...toggled], selected: selected?.id});
   const drawTransform = () => {
     world.style.transform = "translate(" + view.x + "px," + view.y + "px) scale(" + view.zoom + ")";
+    world.classList.toggle("zoom-far", view.zoom < FAR);
     const spacing = GRID_SIZE * view.zoom;
     grid.style.backgroundSize = spacing + "px " + spacing + "px";
     grid.style.backgroundPosition = view.x + "px " + view.y + "px";
     controls.zoom.textContent = Math.round(view.zoom * 100) + "%";
+    remember();
   };
   const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
   const canvasHeight = () => Math.max(100, container.clientHeight - controls.hud.offsetHeight - 20);
-  function fit() {
-    if (!cards.size) return;
+  function fit(force = false) {
+    if (!shown.size) return;
     let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
-    for (const item of cards.values()) {
-      if (item.element.hidden) continue;
+    for (const id of shown) {
+      const item = cards.get(id);
       left = Math.min(left, item.x);
       top = Math.min(top, item.y);
       right = Math.max(right, item.x + WIDTH);
       bottom = Math.max(bottom, item.y + HEIGHT);
     }
     const height = canvasHeight();
-    view.zoom = clamp(Math.min((container.clientWidth - 48) / (right - left),
-      (height - 30) / (bottom - top)), .001, 1);
-    minimumZoom = Math.min(.15, view.zoom);
-    view.x = (container.clientWidth - (left + right) * view.zoom) / 2;
-    view.y = (height - (top + bottom) * view.zoom) / 2;
+    const zoom = clamp(Math.min((container.clientWidth - 48) / (right - left), (height - 30) / (bottom - top)),
+      MIN_ZOOM, 1);
+    if (force || zoom >= READABLE) {
+      view.zoom = zoom;
+      view.x = (container.clientWidth - (left + right) * zoom) / 2;
+      view.y = (height - (top + bottom) * zoom) / 2;
+    } else {
+      // The whole map would be unreadable: open at a readable zoom on the top-left, where the root domain and the
+      // riskiest assets sit. Fit still shows everything on request.
+      view.zoom = OPEN_ZOOM;
+      view.x = 24 - left * OPEN_ZOOM;
+      view.y = 20 - top * OPEN_ZOOM;
+    }
     drawTransform();
   }
-  function descendants(id) {
-    const seen = new Set();
-    const pending = [...(children.get(id) || [])];
-    while (pending.length) {
-      const candidate = pending.pop();
-      if (seen.has(candidate)) continue;
-      seen.add(candidate);
-      pending.push(...(children.get(candidate) || []));
-    }
-    return seen;
+
+  function computeVisible() {
+    const visible = new Set();
+    const visit = id => {
+      if (visible.has(id)) return;
+      const card = cards.get(id);
+      // Overlaps multiply across cases; they stay off the canvas unless filtered for or selected.
+      if (card.kind === "OVERLAP" && kind !== "OVERLAP" && card !== selected) return;
+      visible.add(id);
+      for (const child of structure.get(id) || []) visit(child);
+      if (isOpen(id)) for (const child of folding.get(id) || []) visit(child);
+    };
+    for (const id of roots) visit(id);
+    return visible;
   }
-  function visibility() {
+  // Tree layout per block (an asset and what hangs off it), blocks wrapped into columns. The column count comes
+  // from the folded map so it matches the canvas shape; opening an asset only pushes its neighbours down.
+  function layout() {
+    const positions = new Map();
+    const placed = new Set();
+    const blocks = [];
+    const kids = id => [...(folding.get(id) || []), ...(structure.get(id) || [])].filter(child => shown.has(child));
+    const baseRows = id => (structure.get(id) || []).reduce((sum, child) => sum + baseRows(child), 0) || 1;
+    const baseDepth = id => 1 + Math.max(0, ...(structure.get(id) || []).map(baseDepth));
+    for (const root of roots) {
+      if (!shown.has(root) || placed.has(root)) continue;
+      const local = [];
+      let rows = 0, depth = 0;
+      const visit = (id, level) => {
+        if (placed.has(id)) return;
+        placed.add(id);
+        depth = Math.max(depth, level);
+        local.push([id, level, rows]);
+        const next = kids(id).filter(child => !placed.has(child));
+        if (!next.length) rows += 1;
+        for (const child of next) visit(child, level + 1);
+      };
+      visit(root, 0);
+      blocks.push({local, rows, depth, base: baseRows(root), width: baseDepth(root)});
+    }
+    if (!blocks.length) return positions;
+    const aspect = Math.max(.5, container.clientWidth / canvasHeight());
+    const total = blocks.reduce((sum, block) => sum + block.base * ROW + BLOCK_GAP, 0);
+    const pitch = blocks.reduce((sum, block) => sum + block.width - 1, 0) / blocks.length * COLUMN + WIDTH + COLUMN_GAP;
+    const columns = clamp(Math.round(Math.sqrt(total * aspect / pitch)), 1, 16);
+    const target = total / columns;
+    const assigned = [[]];
+    let cursor = 0;
+    for (const block of blocks) {
+      const height = block.base * ROW + BLOCK_GAP;
+      if (cursor > 0 && cursor + height > target * 1.08 && assigned.length < columns) {
+        assigned.push([]);
+        cursor = 0;
+      }
+      assigned.at(-1).push(block);
+      cursor += height;
+    }
+    let left = GRID_SIZE;
+    for (const column of assigned) {
+      let top = GRID_SIZE;
+      for (const block of column) {
+        for (const [id, level, row] of block.local) positions.set(id, {x: left + level * COLUMN, y: top + row * ROW});
+        top += block.rows * ROW + BLOCK_GAP;
+      }
+      left += Math.max(...column.map(block => block.depth)) * COLUMN + WIDTH + COLUMN_GAP;
+    }
+    return positions;
+  }
+
+  function drawEdge({from, to, line}) {
+    const start = from.x + WIDTH;
+    const end = to.x;
+    const y1 = from.y + HEIGHT / 2;
+    const y2 = to.y + HEIGHT / 2;
+    const bend = Math.max(44, Math.abs(end - start) * .55);
+    line.setAttribute("d", ["M", start, y1, "C", start + bend, y1, end - bend, y2, end, y2].join(" "));
+  }
+  function place(item) {
+    item.element.style.left = item.x + "px";
+    item.element.style.top = item.y + "px";
+    for (const edge of connections.get(item.id) || []) if (edge.line && edge.visible) drawEdge(edge);
+  }
+  function ensureEdge(edge) {
+    if (edge.group) return;
+    edge.line = svg("path", {"class": "flow-line", "marker-end": "url(#flow-arrow)"});
+    edge.group = svg("g", {"class": "flow-edge", "data-type": edge.type});
+    edge.group.append(edge.line);
+    edges.append(edge.group);
+  }
+  // Boxes are built the first time they are shown, so folded evidence costs nothing.
+  function ensure(card) {
+    if (card.element) return;
+    const host = card.kind === "HOST";
+    const element = node("div");
+    element.className = "graph-node";
+    element.dataset.nodeId = card.id;
+    element.dataset.kind = card.kind;
+    element.dataset.selected = "false";
+    if (host) {
+      element.dataset.asset = card.asset;
+      if (card.severity) element.dataset.severity = card.severity;
+      if (card.topLevel) element.dataset.root = "true";
+      if (hasParent.has(card.id)) element.dataset.nested = "true";
+    }
+    const button = node("button");
+    button.type = "button";
+    button.className = "node-select";
+    button.setAttribute("aria-label", (host ? card.asset : card.kind) + " " + card.title);
+    button.setAttribute("aria-pressed", "false");
+    const header = node("span");
+    header.className = "node-header";
+    const badge = node("span", host ? card.asset : card.kind);
+    badge.className = "node-kind";
+    header.append(badge);
+    if (card.detail.is_new) {
+      const fresh = node("span", "NEW");
+      fresh.className = "node-new";
+      header.append(fresh);
+    }
+    const body = node("span");
+    body.className = "node-body";
+    const title = node("strong", card.title);
+    title.className = "node-title";
+    title.title = card.title;
+    const secondary = node("span", card.meta);
+    secondary.className = "node-secondary";
+    body.append(title, secondary);
+    const footer = node("span");
+    footer.className = "node-footer";
+    if (host) {
+      for (const level of ["high", "medium", "low"]) {
+        if (!card.counts[level]) continue;
+        const chip = node("span", card.counts[level] + " " + TIER_LABEL[level]);
+        chip.className = "node-chip";
+        chip.dataset.level = level;
+        footer.append(chip);
+      }
+      card.footerDetail = node("span", plural(card.detail.evidence, "record"));
+    } else {
+      card.footerDetail = node("span", card.digest ? "sha256:" + card.digest.slice(0, 8) + "…" : "No evidence digest");
+      if (card.digest) card.footerDetail.title = card.digest;
+    }
+    card.footerDetail.className = "node-digest";
+    footer.append(card.footerDetail);
+    button.append(header, body, footer);
+    button.onclick = event => { if (!event.detail) select(card.id, true); };
+    element.append(button);
+    for (const side of ["input", "output"]) {
+      const port = node("span");
+      port.className = "node-port node-port-" + side;
+      port.setAttribute("aria-hidden", "true");
+      element.append(port);
+    }
+    if ((host || card.kind === "INTENT") && folding.has(card.id)) {
+      card.toggle = node("button");
+      card.toggle.type = "button";
+      card.toggle.className = "node-toggle";
+      card.toggle.onclick = () => toggle(card);
+      if (!host) {
+        const leaves = [...descendants(card.id)].filter(id => !folding.has(id)).length;
+        card.count = node("span", "+" + leaves + " hidden");
+        card.count.className = "node-count";
+        footer.append(card.count);
+      }
+      element.append(card.toggle);
+    }
+    card.button = button;
+    card.element = element;
+    world.append(element);
+  }
+
+  const searchText = card => card.search ??= [card.kind, card.asset, card.title, card.meta,
+    JSON.stringify(card.detail)].join(" ").toLowerCase();
+  const matchesKind = card => !kind || (kind === "NEW" ? Boolean(card.detail.is_new) : card.kind === kind);
+  const own = (card, term) => matchesKind(card) && (!term || searchText(card).includes(term));
+  // An asset matches a filter or search when it, or any of its folded evidence, does.
+  function matches(card, term) {
+    if (card.kind !== "HOST") return own(card, term);
+    if (!kind && (!term || searchText(card).includes(term))) return true;
+    return evidenceOf.get(card.id).some(item => own(item, term));
+  }
+  function paint() {
     const term = controls.search.value.trim().toLowerCase();
-    const hidden = new Set();
-    for (const id of collapsed) for (const child of descendants(id)) hidden.add(child);
-    for (const item of cards.values()) {
-      // Overlaps (cross-case correlations) are red and multiply fast; keep them off the canvas
-      // until the Overlaps filter is chosen. They always remain in the side panel.
-      const overlapHidden = item.kind === "OVERLAP" && kind !== "OVERLAP";
-      item.element.hidden = hidden.has(item.id) || overlapHidden;
-      const kindMatch = !kind || (kind === "NEW" ? item.detail.is_new : kind === item.kind);
-      item.element.classList.toggle("dimmed", !kindMatch || !item.search.includes(term));
-      if (item.toggle) {
-        const open = !collapsed.has(item.id);
-        item.toggle.textContent = open ? "[-]" : "[+]";
-        item.toggle.setAttribute("aria-expanded", String(open));
-        item.toggle.setAttribute("aria-label", open ? "Collapse children" : "Expand children");
-        item.count.hidden = open;
-        item.footerDetail.hidden = !open;
+    for (const id of shown) {
+      const card = cards.get(id);
+      card.element.classList.toggle("dimmed", !matches(card, term));
+    }
+  }
+  function sync() {
+    shown = computeVisible();
+    const positions = layout();
+    for (const card of cards.values()) {
+      const position = positions.get(card.id);
+      if (position && !card.pinned) Object.assign(card, position);
+      if (!shown.has(card.id)) {
+        if (card.element) card.element.hidden = true;
+        continue;
+      }
+      ensure(card);
+      card.element.hidden = false;
+      card.element.style.left = card.x + "px";
+      card.element.style.top = card.y + "px";
+      if (card.toggle) {
+        const open = isOpen(card.id);
+        card.element.dataset.open = String(open);
+        card.toggle.textContent = open ? "[-]" : "[+]";
+        card.toggle.setAttribute("aria-expanded", String(open));
+        card.toggle.setAttribute("aria-label", card.kind === "HOST" ? (open ? "Hide evidence" : "Show evidence")
+          : (open ? "Collapse children" : "Expand children"));
+        if (card.count) {
+          card.count.hidden = open;
+          card.footerDetail.hidden = !open;
+        }
       }
     }
     for (const edge of flow) {
-      const invisible = edge.from.element.hidden || edge.to.element.hidden;
-      edge.group.classList.toggle("collapsed-edge", invisible);
+      edge.visible = shown.has(edge.from.id) && shown.has(edge.to.id);
+      if (edge.visible) {
+        ensureEdge(edge);
+        drawEdge(edge);
+      }
+      edge.group?.classList.toggle("collapsed-edge", !edge.visible);
     }
-    const shown = [...cards.values()].filter(item => !item.element.hidden).length;
-    controls.summary.textContent = shown === cards.size
-      ? cards.size + " nodes · " + links.length + " connections"
-      : shown + " of " + cards.size + " nodes shown";
+    paint();
+    highlight();
+    const assets = [...cards.values()].filter(card => card.kind === "HOST").length;
+    controls.summary.textContent = plural(assets, "asset") + " · " + plural(cards.size - assets, "evidence record") +
+      (shown.size < cards.size ? " · " + shown.size + " boxes shown" : "");
   }
   function highlight() {
     const active = hover || selected;
-    const linked = new Set(active ? connections.get(active.id) : []);
+    const linked = new Set(active && shown.has(active.id) ? connections.get(active.id) : []);
     const neighbors = new Set();
     for (const edge of linked) {
       neighbors.add(edge.from);
       neighbors.add(edge.to);
     }
-    for (const item of cards.values()) {
+    for (const id of shown) {
+      const item = cards.get(id);
       item.element.classList.toggle("is-focus", item === active);
       item.element.classList.toggle("is-linked", item !== active && neighbors.has(item));
       item.element.classList.toggle("context-dim", Boolean(active) && item !== active && !neighbors.has(item));
     }
     for (const edge of flow) {
+      if (!edge.visible) continue;
       const related = linked.has(edge);
       edge.group.classList.toggle("is-linked", related);
       edge.group.classList.toggle("is-muted", Boolean(active) && !related);
-      edge.line.setAttribute("marker-end", related ? "url(#flow-arrow-active)" : "url(#flow-arrow)");
+      if (edge.related !== related) {
+        edge.related = related;
+        edge.line.setAttribute("marker-end", related ? "url(#flow-arrow-active)" : "url(#flow-arrow)");
+      }
     }
   }
+  function toggle(card) {
+    toggled.set(card.id, !isOpen(card.id));
+    touched = true;
+    // Re-flow around the toggled box so it stays put on screen.
+    const anchor = {x: card.x, y: card.y};
+    sync();
+    view.x += (anchor.x - card.x) * view.zoom;
+    view.y += (anchor.y - card.y) * view.zoom;
+    drawTransform();
+  }
   function note(item) {
-    const clean = value => String(value || "").replace(/[\r\n\t]+/g, " ")
+    const clean = value => String(value ?? "").replace(/[\r\n\t]+/g, " ")
       .replace(/[\\<>*_[\]\x60]/g, "\\$&");
+    if (item.kind === "HOST") {
+      const detail = item.detail;
+      return ["# " + clean(item.title), "",
+        "- Asset: " + item.asset,
+        "- Addresses: " + clean(detail.addresses.join(", ") || "none recorded"),
+        "- HTTP: " + clean(detail.http_status ?? "not fingerprinted"),
+        "- Evidence: " + detail.evidence + " records from " + detail.sources + " sources",
+        ...detail.findings.map(finding => "- Exposure: " + clean(finding.category.replaceAll("_", " ")) + " (" +
+          finding.level + ", " + clean(finding.status.replaceAll("_", " ")) + ")"), ""].join("\n");
+    }
     const related = new Set([item.id, item.detail.artifact, item.detail.related, ...descendants(item.id)]);
     const linked = overlaps.filter(alert => related.has(alert.id) ||
       related.has(alert.left_artifact) || related.has(alert.right_artifact));
@@ -215,24 +684,9 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
         clean(alert.left_case) + " / " + clean(alert.right_case) + ") " +
         alert.left_evidence_sha256 + " / " + alert.right_evidence_sha256), ""].join("\n");
   }
-  function select(id, reveal = false) {
-    const item = cards.get(id);
-    if (!item) return;
-    let expanded = false;
-    for (const parent of [...collapsed]) {
-      if (descendants(parent).has(id)) {
-        collapsed.delete(parent);
-        expanded = true;
-      }
-    }
-    if (expanded) relayout();
-    visibility();
-    if (selected) selected.element.dataset.selected = "false";
-    selected?.button.setAttribute("aria-pressed", "false");
-    selected = item;
-    item.element.dataset.selected = "true";
-    item.button.setAttribute("aria-pressed", "true");
-    highlight();
+  function inspect(item) {
+    const heading = node("strong", item.title);
+    heading.dataset.card = item.id;
     const copy = node("button", "Copy Obsidian Note");
     copy.type = "button";
     copy.className = "copy-note";
@@ -246,120 +700,60 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
         notice.textContent = "Clipboard unavailable.";
       }
     };
-    controls.inspector.replaceChildren(node("strong", item.title), node("p", item.kind + " · " + item.meta),
-      copy, notice, node("pre", JSON.stringify(item.detail, null, 2)));
+    if (item.kind !== "HOST") {
+      return [heading, node("p", item.kind + " · " + item.meta), copy, notice, node("pre", JSON.stringify(item.detail, null, 2))];
+    }
+    const detail = item.detail;
+    const facts = node("dl");
+    facts.className = "inspector-facts";
+    for (const [label, value] of [["Addresses", detail.addresses.join(", ") || "None recorded"],
+      ["HTTP", detail.http_status ?? "Not fingerprinted"], ["Page title", detail.title || "—"],
+      ["Technologies", detail.technologies.join(", ") || "—"],
+      ["Evidence", plural(detail.evidence, "record") + " from " + plural(detail.sources, "source")]]) {
+      facts.append(node("dt", label), node("dd", String(value)));
+    }
+    const exposures = node("div");
+    exposures.className = "inspector-findings";
+    if (!detail.findings.length) exposures.append(node("p", "No exposures recorded for this asset."));
+    for (const finding of detail.findings) {
+      const button = node("button");
+      button.type = "button";
+      button.className = "alert-item";
+      button.dataset.level = finding.level;
+      button.append(node("strong", finding.category.replaceAll("_", " ")),
+        node("small", finding.level + " · " + finding.status.replaceAll("_", " ")));
+      button.onclick = () => select(finding.id, true);
+      exposures.append(button);
+    }
+    return [heading, node("p", item.asset + " · " + item.meta), facts, exposures, copy, notice];
+  }
+  function mark(item, value) {
+    if (!item?.element) return;
+    item.element.dataset.selected = String(value);
+    item.button.setAttribute("aria-pressed", String(value));
+  }
+  function select(id, reveal = false) {
+    // A seed folded into an asset box (a URL, an IP the domain resolved to) selects that box.
+    if (!cards.has(id)) id = hostOf.get(id);
+    const item = cards.get(id);
+    if (!item) return;
+    // Open every folded box on the way down, so the selection is on the canvas.
+    for (let parent = foldParent.get(id); parent; parent = foldParent.get(parent)) {
+      if (!isOpen(parent)) toggled.set(parent, true);
+    }
+    mark(selected, false);
+    selected = item;
+    sync();
+    mark(item, true);
+    controls.inspector.replaceChildren(...inspect(item));
     if (reveal) {
+      touched = true;
       view.x = container.clientWidth / 2 - (item.x + WIDTH / 2) * view.zoom;
       view.y = canvasHeight() / 2 - (item.y + HEIGHT / 2) * view.zoom;
-      drawTransform();
     }
+    drawTransform();
   }
-  function drawEdge({from, to, line, pill}) {
-    const start = from.x + WIDTH;
-    const end = to.x;
-    const y1 = from.y + HEIGHT / 2;
-    const y2 = to.y + HEIGHT / 2;
-    const bend = Math.max(44, Math.abs(end - start) * .55);
-    line.setAttribute("d", ["M", start, y1, "C", start + bend, y1, end - bend, y2, end, y2].join(" "));
-    pill.setAttribute("transform", "translate(" + ((start + end) / 2) + " " + ((y1 + y2) / 2 - 11) + ")");
-  }
-  function place(item) {
-    item.element.style.left = item.x + "px";
-    item.element.style.top = item.y + "px";
-    for (const edge of connections.get(item.id) || []) drawEdge(edge);
-  }
-  for (const [from, to, text] of links) {
-    if (!cards.has(from) || !cards.has(to)) continue;
-    const line = svg("path", {"class": "flow-line", "marker-end": "url(#flow-arrow)"});
-    const label = svg("text", {"class": "flow-label"});
-    label.textContent = text;
-    const width = text.length * 6 + 16;
-    const pill = svg("g");
-    pill.append(svg("rect", {"class": "flow-label-bg", x: -width / 2, y: -8, width, height: 16, rx: 4}), label);
-    const group = svg("g", {"class": "flow-edge"});
-    group.append(line, pill);
-    edges.append(group);
-    const edge = {from: cards.get(from), to: cards.get(to), group, line, pill};
-    flow.push(edge);
-    if (text === "spawns" || text === "yields" || text === "overlaps_with") {
-      if (!children.has(from)) children.set(from, []);
-      children.get(from).push(to);
-    }
-    for (const key of [from, to]) {
-      if (!connections.has(key)) connections.set(key, []);
-      connections.get(key).push(edge);
-    }
-  }
-  for (const item of cards.values()) {
-    const element = node("div");
-    element.className = "graph-node";
-    element.dataset.nodeId = item.id;
-    element.dataset.kind = item.kind;
-    element.dataset.selected = "false";
-    item.search = [item.kind, item.title, item.meta, JSON.stringify(item.detail)].join(" ").toLowerCase();
-    const selectButton = node("button");
-    selectButton.type = "button";
-    selectButton.className = "node-select";
-    selectButton.setAttribute("aria-label", item.kind + " " + item.title);
-    selectButton.setAttribute("aria-pressed", "false");
-    item.button = selectButton;
-    const header = node("span");
-    header.className = "node-header";
-    const badge = node("span", item.kind);
-    badge.className = "node-kind";
-    header.append(badge);
-    if (item.detail.is_new) {
-      const fresh = node("span", "NEW");
-      fresh.className = "node-new";
-      header.append(fresh);
-    }
-    const body = node("span");
-    body.className = "node-body";
-    const title = node("strong", item.title);
-    title.className = "node-title";
-    const secondary = node("span", item.meta);
-    secondary.className = "node-secondary";
-    body.append(title, secondary);
-    const footer = node("span");
-    footer.className = "node-footer";
-    item.footerDetail = node("span", item.digest ? "sha256:" + item.digest.slice(0, 8) + "…" : "No evidence digest");
-    item.footerDetail.className = "node-digest";
-    if (item.digest) item.footerDetail.title = item.digest;
-    footer.append(item.footerDetail);
-    selectButton.append(header, body, footer);
-    selectButton.onclick = event => { if (!event.detail) select(item.id, true); };
-    element.append(selectButton);
-    for (const side of ["input", "output"]) {
-      const port = node("span");
-      port.className = "node-port node-port-" + side;
-      port.setAttribute("aria-hidden", "true");
-      element.append(port);
-    }
-    if (["SEED", "INTENT"].includes(item.kind) && children.has(item.id)) {
-      item.toggle = node("button");
-      item.toggle.type = "button";
-      item.toggle.className = "node-toggle";
-      item.toggle.onclick = () => {
-        if (collapsed.has(item.id)) collapsed.delete(item.id);
-        else collapsed.add(item.id);
-        // Re-flow around the toggled box so it stays put on screen.
-        const anchor = {x: item.x, y: item.y};
-        relayout();
-        view.x += (anchor.x - item.x) * view.zoom;
-        view.y += (anchor.y - item.y) * view.zoom;
-        drawTransform();
-        visibility();
-      };
-      const leafCount = [...descendants(item.id)].filter(id => !children.has(id)).length;
-      item.count = node("span", "+" + leafCount + " hidden");
-      item.count.className = "node-count";
-      footer.append(item.count);
-      element.append(item.toggle);
-    }
-    item.element = element;
-    world.append(element);
-    place(item);
-  }
+
   function boxAt(target) {
     return target instanceof Element ? cards.get(target.closest(".graph-node")?.dataset.nodeId) : undefined;
   }
@@ -385,8 +779,9 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
       card.x = clamp(left + dx / view.zoom, -100000, 100000);
       card.y = clamp(top + dy / view.zoom, -100000, 100000);
       card.element.style.translate = (card.x - left) + "px " + (card.y - top) + "px";
-      for (const edge of connections.get(card.id) || []) drawEdge(edge);
+      for (const edge of connections.get(card.id) || []) if (edge.visible) drawEdge(edge);
     } else {
+      touched = true;
       view.x = left + dx;
       view.y = top + dy;
       drawTransform();
@@ -424,6 +819,8 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
       place(card);
       if (completed) {
         card.pinned = true;
+        touched = true;
+        remember();
         save({positions: {[card.id]: {x: card.x, y: card.y}}, reset: false});
       }
     } else if (completed) select(card.id);
@@ -434,7 +831,8 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
   function zoomAt(factor, x = container.clientWidth / 2, y = canvasHeight() / 2) {
     if (!cards.size || activity) return;
     const previous = view.zoom;
-    view.zoom = clamp(previous * factor, minimumZoom, 2);
+    touched = true;
+    view.zoom = clamp(previous * factor, MIN_ZOOM, 2);
     view.x = x - (x - view.x) * view.zoom / previous;
     view.y = y - (y - view.y) * view.zoom / previous;
     drawTransform();
@@ -445,12 +843,12 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
     const rect = container.getBoundingClientRect();
     zoomAt(Math.exp(-event.deltaY * .0018), event.clientX - rect.left, event.clientY - rect.top);
   };
-  controls.search.oninput = visibility;
+  controls.search.oninput = paint;
   for (const button of buttons) {
     button.onclick = () => {
       kind = button.dataset.filter;
       for (const other of buttons) other.setAttribute("aria-pressed", String(other === button));
-      visibility();
+      sync(); // the Overlaps filter adds or removes boxes
     };
   }
   controls.zoomIn.onclick = () => zoomAt(1.2);
@@ -459,6 +857,7 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
     controls.workspace.classList.toggle("is-expanded", open);
     controls.fullscreen.setAttribute("aria-pressed", String(open));
     controls.fullscreen.textContent = open ? "Exit Full Screen" : "Full Screen";
+    sync(); // the canvas changed shape, so the map re-wraps to match it
     fit();
   }
   controls.fullscreen.onclick = () => expand(!controls.workspace.classList.contains("is-expanded"));
@@ -468,101 +867,27 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
       controls.fullscreen.focus();
     }
   };
-  controls.fit.onclick = fit;
+  controls.fit.onclick = () => {
+    touched = true;
+    fit(true);
+  };
   controls.reset.onclick = () => {
     for (const item of cards.values()) item.pinned = false;
-    relayout();
+    touched = true;
+    sync();
     fit();
     save({positions: {}, reset: true});
   };
-  // Tree layout: each root's branch occupies its own rows (seed -> pivot -> evidence -> exposure), and the
-  // branches wrap into columns so the canvas stays close to the screen's shape instead of one tall strip.
-  function layout() {
-    const positions = new Map();
-    const placed = new Set();
-    const parents = new Set([...children.values()].flat());
-    const size = id => descendants(id).size;
-    const roots = [...cards.keys()].filter(id => !parents.has(id))
-      .sort((a, b) => (cards.get(b).kind === "SEED") - (cards.get(a).kind === "SEED") || size(b) - size(a));
-    const blocks = [];
-    let deepest = 0;
-    for (const root of roots) {
-      const local = [];
-      let rows = 0;
-      let depthMax = 0;
-      const visit = (id, depth) => {
-        if (placed.has(id)) return;
-        placed.add(id);
-        deepest = Math.max(deepest, depth);
-        depthMax = Math.max(depthMax, depth);
-        const next = collapsed.has(id) ? [] : (children.get(id) || []).filter(child => !placed.has(child));
-        local.push([id, depth, rows]);
-        if (!next.length) rows += 1;
-        for (const child of next) visit(child, depth + 1);
-      };
-      visit(root, 0);
-      blocks.push({local, rows, depth: depthMax});
-    }
-    const width = (deepest + 1) * COLUMN + 120;
-    const total = blocks.reduce((sum, block) => sum + block.rows + 1, 0);
-    const columns = clamp(Math.round(Math.sqrt(total * ROW * 1.6 / width)), 1, 8);
-    const target = total / columns;
-    // Assign branches to columns, then size each column to its deepest branch.
-    const assigned = [[]];
-    let cursor = 0;
-    for (const block of blocks) {
-      if (cursor > 0 && cursor + block.rows > target * 1.15 && assigned.length < columns) {
-        assigned.push([]);
-        cursor = 0;
-      }
-      assigned.at(-1).push(block);
-      cursor += block.rows + 1;
-    }
-    let left = GRID_SIZE;
-    for (const group of assigned) {
-      let top = 0;
-      for (const block of group) {
-        for (const [id, depth, row] of block.local) {
-          positions.set(id, {x: left + depth * COLUMN, y: GRID_SIZE + (top + row) * ROW});
-        }
-        top += block.rows + 1;
-      }
-      left += (Math.max(...group.map(block => block.depth)) + 1) * COLUMN + 120;
-    }
-    // Folded descendants wait at their ancestor's position until the branch opens.
-    for (const id of collapsed) {
-      for (const child of descendants(id)) if (!positions.has(child)) positions.set(child, positions.get(id));
-    }
-    return positions;
-  }
-  function relayout() {
-    const positions = layout();
-    for (const item of cards.values()) {
-      const position = positions.get(item.id);
-      if (position && !item.pinned) Object.assign(item, position);
-      place(item);
+
+  sync();
+  if (selected?.element) {
+    mark(selected, true);
+    // Refresh the inspector only if it still shows this box (not a transcript opened since).
+    if (controls.inspector.querySelector("[data-card]")?.dataset.card === selected.id) {
+      controls.inspector.replaceChildren(...inspect(selected));
     }
   }
-  if (cards.size > FOLD_ABOVE) {
-    const seeds = [...cards.values()].filter(item => item.kind === "SEED" && children.has(item.id));
-    const biggest = seeds.reduce((best, item) => !best || descendants(item.id).size > descendants(best.id).size ? item : best, null);
-    for (const seed of seeds) {
-      const findings = [...descendants(seed.id)].some(id => ["EXPOSURE", "OVERLAP"].includes(cards.get(id).kind));
-      if (seed !== biggest && !findings) collapsed.add(seed.id);
-    }
-    // Fold big source branches (a single ct/subfinder run can yield hundreds of hosts) so the graph
-    // opens readable instead of as a wall of nodes. A branch that reached an exposure stays open.
-    for (const item of cards.values()) {
-      if (item.kind !== "INTENT" || !children.has(item.id) || collapsed.has(item.id)) continue;
-      const kids = descendants(item.id);
-      if (kids.size >= FOLD_BRANCH && ![...kids].some(id => cards.get(id).kind === "EXPOSURE")) {
-        collapsed.add(item.id);
-      }
-    }
-  }
-  relayout();
-  visibility();
-  if (cards.size) fit();
+  if (cards.size && !touched) fit();
   else drawTransform();
   return {select};
 }
