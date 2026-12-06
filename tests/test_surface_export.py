@@ -302,3 +302,14 @@ def test_export_iocs_separates_confirmed_infrastructure_from_inference(case, cap
     assert result == [{"indicator_type": "domain", "indicator_value": "www.example.test",
                        "confidence_state": "confirmed", "source_collector": "ct",
                        "evidence_sha256": "f" * 64, "first_seen": first_seen, "notes": ""}]
+
+
+def test_probe_indicators_cover_metadata_and_bundle_paths():
+    from harness import ioc_export
+    # A JS bundle observation carries script_path, not metadata_path: both must yield a URL, never raise.
+    meta = {"host": "www.example.test", "http_status": 200, "metadata_path": "/robots.txt"}
+    bundle = {"host": "www.example.test", "http_status": 200, "script_path": "/_nuxt/app.9f3a.js"}
+    assert ("url", "https://www.example.test/robots.txt", "Observed HTTPS success") in list(
+        ioc_export.indicators("probe", meta))
+    assert ("url", "https://www.example.test/_nuxt/app.9f3a.js", "Observed HTTPS success") in list(
+        ioc_export.indicators("probe", bundle))  # the regression: this used to KeyError on metadata_path

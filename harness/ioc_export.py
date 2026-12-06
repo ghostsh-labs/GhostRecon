@@ -80,9 +80,11 @@ def indicators(source, facts):
         for value in answers:
             yield kind, value["host"] if record == "MX" else value, f"DNS {record}"
     if source == "probe" and 200 <= facts.get("http_status", 0) < 300:
-        host = facts["host"]
-        origin = f"https://[{host}]" if ":" in host else f"https://{host}"
-        yield "url", origin + facts["metadata_path"], "Observed HTTPS success"
+        # A probe observation is either a metadata fetch (metadata_path) or a JS bundle (script_path).
+        path = facts.get("metadata_path") or facts.get("script_path")
+        if path and "host" in facts:
+            origin = f"https://[{facts['host']}]" if ":" in facts["host"] else f"https://{facts['host']}"
+            yield "url", origin + path, "Observed HTTPS success"
 
 
 def build(db):
