@@ -6,6 +6,7 @@ const GRID_SIZE = 22;
 const COLUMN = 314; // horizontal step between tree depths
 const ROW = 148; // vertical step between leaves
 const FOLD_ABOVE = 40; // larger graphs open with quiet host branches folded
+const FOLD_BRANCH = 12; // a source branch this large (e.g. ct returning hundreds) opens folded
 
 export function node(tag, text) {
   const element = document.createElement(tag);
@@ -147,7 +148,10 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
     const hidden = new Set();
     for (const id of collapsed) for (const child of descendants(id)) hidden.add(child);
     for (const item of cards.values()) {
-      item.element.hidden = hidden.has(item.id);
+      // Overlaps (cross-case correlations) are red and multiply fast; keep them off the canvas
+      // until the Overlaps filter is chosen. They always remain in the side panel.
+      const overlapHidden = item.kind === "OVERLAP" && kind !== "OVERLAP";
+      item.element.hidden = hidden.has(item.id) || overlapHidden;
       const kindMatch = !kind || (kind === "NEW" ? item.detail.is_new : kind === item.kind);
       item.element.classList.toggle("dimmed", !kindMatch || !item.search.includes(term));
       if (item.toggle) {
@@ -160,9 +164,13 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
       }
     }
     for (const edge of flow) {
-      const invisible = hidden.has(edge.from.id) || hidden.has(edge.to.id);
+      const invisible = edge.from.element.hidden || edge.to.element.hidden;
       edge.group.classList.toggle("collapsed-edge", invisible);
     }
+    const shown = [...cards.values()].filter(item => !item.element.hidden).length;
+    controls.summary.textContent = shown === cards.size
+      ? cards.size + " nodes · " + links.length + " connections"
+      : shown + " of " + cards.size + " nodes shown";
   }
   function highlight() {
     const active = hover || selected;
@@ -541,6 +549,15 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
     for (const seed of seeds) {
       const findings = [...descendants(seed.id)].some(id => ["EXPOSURE", "OVERLAP"].includes(cards.get(id).kind));
       if (seed !== biggest && !findings) collapsed.add(seed.id);
+    }
+    // Fold big source branches (a single ct/subfinder run can yield hundreds of hosts) so the graph
+    // opens readable instead of as a wall of nodes. A branch that reached an exposure stays open.
+    for (const item of cards.values()) {
+      if (item.kind !== "INTENT" || !children.has(item.id) || collapsed.has(item.id)) continue;
+      const kids = descendants(item.id);
+      if (kids.size >= FOLD_BRANCH && ![...kids].some(id => cards.get(id).kind === "EXPOSURE")) {
+        collapsed.add(item.id);
+      }
     }
   }
   relayout();

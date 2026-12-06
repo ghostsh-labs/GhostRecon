@@ -110,8 +110,15 @@ def test_case_canvas_drag_reload_and_overlap_panel(tmp_path):
                 page.get_by_role("button", name="New", exact=True).click()
                 assert seed.evaluate("(box) => box.classList.contains('dimmed')")
                 assert not confirmed.evaluate("(box) => box.classList.contains('dimmed')")
+                # Overlaps are hidden by default, so the overlaps_with edge starts collapsed (2 of 3 shown).
+                assert not page.locator('[data-kind="OVERLAP"]').first.is_visible()
+                assert page.locator(".flow-edge:not(.collapsed-edge)").count() == 2
+                # The Overlaps filter brings the red cross-case node (and its edge) back onto the canvas.
+                page.get_by_role("button", name="Overlaps", exact=True).click()
+                assert page.locator('[data-kind="OVERLAP"]').first.is_visible()
                 assert page.locator(".flow-edge:not(.collapsed-edge)").count() == 3
                 page.get_by_role("button", name="All", exact=True).click()
+                assert not page.locator('[data-kind="OVERLAP"]').first.is_visible()
                 page.locator("#graph-search").fill("absent-fixture")
                 assert page.locator(".graph-node.dimmed").count() == 4
                 page.locator("#graph-search").fill("")
