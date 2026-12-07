@@ -497,10 +497,14 @@ def excerpt_verified(db, artifact_sha256, excerpt):
     return None
 
 
+LEVELS = ("critical", "high", "medium", "low")
+
+
 def severity(impact, preconditions):
-    """Severity from what an outsider gets and what they would still need, never from the category alone."""
+    """Severity from what an outsider gets and what they would still need, never from the category alone: data or
+    control with nothing else needed is critical, and each precondition drops it a level, down to low."""
     if impact in ("data", "control"):
-        return "high" if not preconditions else "medium" if len(preconditions) <= 2 else "low"
+        return LEVELS[min(len(preconditions), len(LEVELS) - 1)]
     return "low" if impact == "information" else "info"
 
 

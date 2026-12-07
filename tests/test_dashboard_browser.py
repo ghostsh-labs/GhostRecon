@@ -219,6 +219,22 @@ def test_case_canvas_drag_reload_and_overlap_panel(tmp_path):
                 assert not page.locator("#canvas-workspace").evaluate("(workspace) => workspace.classList.contains('is-expanded')")
                 # The findings panel summarizes the case: ranked rows, a jump to the map, and triage in place.
                 playwright.expect(page.locator("#findings-summary")).to_have_text("1 low across 1 asset")
+                # The board: one box per set, lit only when something is in it; a lit box opens its section.
+                tiles = page.locator("#severity .tile")
+                assert tiles.evaluate_all("(boxes) => boxes.map(box => [box.dataset.level, box.dataset.lit, "
+                                          "box.querySelector('.tile-count').textContent])") == [
+                    ["critical", "false", "0"], ["high", "false", "0"], ["medium", "false", "0"],
+                    ["low", "true", "1"], ["lead", "false", "0"], ["info", "false", "0"], ["closed", "false", "0"]]
+                assert page.locator('#severity .tile[data-level="critical"]').is_disabled()
+                low = page.locator('#findings-panel .finding-section[data-level="low"]')
+                low.locator(":scope > summary").click()
+                playwright.expect(low).not_to_have_attribute("open", "")
+                page.locator('#severity .tile[data-level="low"]').click()
+                playwright.expect(low).to_have_attribute("open", "")
+                assert page.locator("#check-tally").is_hidden()
+                # The graph box shows its whole name: the title line is never squeezed below its own height.
+                title = seed.locator(".node-title")
+                assert title.evaluate("(line) => line.scrollHeight <= line.clientHeight + 1")
                 row = page.locator("#findings-panel .finding-row")
                 assert row.count() == 1 and row.locator(".finding-head strong").inner_text() == "Exposed service"
                 assert row.locator(".finding-meta").inner_text() == "example.test · confirmed exposure · evidence recorded"
@@ -236,6 +252,8 @@ def test_case_canvas_drag_reload_and_overlap_panel(tmp_path):
                 playwright.expect(page.locator("#findings-summary")).to_have_text(
                     "No exposures recorded across 1 asset")
                 playwright.expect(page.locator('#findings-panel .finding-section[data-level="closed"] > summary')).to_contain_text("1")
+                playwright.expect(page.locator('#severity .tile[data-level="closed"]')).to_have_attribute("data-lit", "true")
+                playwright.expect(page.locator('#severity .tile[data-level="low"]')).to_have_attribute("data-lit", "false")
                 page.locator("#case-select").select_option("campaign")
                 playwright.expect(page.locator("#case-title")).to_have_text("campaign")
                 with page.expect_response(lambda response: response.url.endswith("/api/tasks/campaign/layout")) as reset:

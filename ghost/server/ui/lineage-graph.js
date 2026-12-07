@@ -1,10 +1,10 @@
 
 const NS = "http://www.w3.org/2000/svg";
 const WIDTH = 232;
-const HEIGHT = 76;
+const HEIGHT = 88; // keep in step with .graph-node in dashboard.css
 const GRID_SIZE = 22;
 const COLUMN = 268; // horizontal step between tree depths
-const ROW = 88; // vertical step between rows inside one block
+const ROW = 102; // vertical step between rows inside one block
 const BLOCK_GAP = 14; // extra space between asset blocks stacked in one column
 const COLUMN_GAP = 64; // extra space between wrapped columns
 const FOLD_ABOVE = 40; // larger graphs open as an asset map with every asset's evidence folded
@@ -13,9 +13,9 @@ const READABLE = .68; // an automatic view never opens smaller than this; Fit ca
 const OPEN_ZOOM = .85; // zoom for the automatic view when the whole map would be unreadable
 const FAR = .5; // below this zoom, boxes switch to a large-title overview style
 const MIN_ZOOM = .05;
-const TIERS = ["high", "medium", "low", "lead", "info"];
-const RISKS = ["high", "medium", "low"]; // the tiers that colour an asset
-const CHIPS = {high: "high", medium: "med", low: "low", lead: "to check"};
+const TIERS = ["critical", "high", "medium", "low", "lead", "info"];
+const RISKS = ["critical", "high", "medium", "low"]; // the tiers that colour an asset
+const CHIPS = {critical: "critical", high: "high", medium: "med", low: "low", lead: "to check"};
 const levelName = level => level === "lead" ? "unconfirmed lead" : level;
 const ASSET_LABEL = {domain: "DOMAIN", ip: "IP", organization: "ORG", github_org: "ORG", github_user: "USER",
   repository: "REPO", asn: "ASN", email: "EMAIL", ioc: "IOC", case: "CASE", artifact_file: "FILE"};
@@ -221,7 +221,7 @@ function graphData(state, overlaps, caseName) {
   for (const [id, finding] of Object.entries(state.findings)) push(findingsOf, finding.artifact, [id, finding]);
   for (const card of hosts) {
     const addresses = new Set(), tech = new Set(), found = [];
-    const counts = {high: 0, medium: 0, low: 0, lead: 0, info: 0};
+    const counts = Object.fromEntries(TIERS.map(level => [level, 0]));
     let status = null, rank = 9, title = "", ports = 0, evidence = 0, records = 0, fresh = false;
     const sources = pivotsOf.get(card.id) || [];
     for (const [pivotId, pivot] of sources) {
@@ -360,8 +360,8 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
     }
   }
   const isOpen = id => toggled.has(id) ? toggled.get(id) : cards.get(id).kind === "HOST" ? small : !foldFirst.has(id);
-  const rank = card => card.kind !== "HOST" ? 7 : card.topLevel ? 0 : card.detail.asset_kind !== "domain" ? 5
-    : {high: 1, medium: 2, low: 3}[card.severity] || 4;
+  const rank = card => card.kind !== "HOST" ? 7 : card.topLevel ? 0 : card.detail.asset_kind !== "domain" ? 6
+    : {critical: 1, high: 2, medium: 3, low: 4}[card.severity] || 5;
   const roots = [...cards.values()].filter(card => !hasParent.has(card.id)).sort((left, right) =>
     rank(left) - rank(right) || (rank(left) === 0 ? right.detail.evidence - left.detail.evidence : 0) ||
     left.title.localeCompare(right.title)).map(card => card.id);
@@ -505,6 +505,7 @@ export function renderGraph(container, state, overlaps, caseName, save, controls
     if (host) {
       element.dataset.asset = card.asset;
       if (card.severity) element.dataset.severity = card.severity;
+      else if (card.counts.lead) element.dataset.pending = "true";
       if (card.topLevel) element.dataset.root = "true";
       if (hasParent.has(card.id)) element.dataset.nested = "true";
     }

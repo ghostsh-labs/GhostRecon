@@ -754,8 +754,9 @@ def test_collected_text_reaches_every_role_inside_marked_blocks(case):
 
 
 def test_severity_comes_from_impact_and_preconditions_not_the_category():
-    assert sweep_engine.severity("data", []) == "high"
-    assert sweep_engine.severity("control", ["a victim opens a link"]) == "medium"
+    assert sweep_engine.severity("data", []) == "critical"
+    assert sweep_engine.severity("control", ["a victim opens a link"]) == "high"
+    assert sweep_engine.severity("control", ["a victim opens a link", "an account"]) == "medium"
     assert sweep_engine.severity("data", ["an account", "a login", "an internal network position"]) == "low"
     assert sweep_engine.severity("information", []) == "low"
     assert sweep_engine.severity("none", []) == "info"
@@ -804,7 +805,7 @@ def test_an_exposure_is_confirmed_only_when_the_reviewer_agrees(case):
     db = Investigation(case)
     findings = {row["category"]: row for row in db.findings["findings"].values()}
     storage, shadow = findings["exposed_storage"], findings["shadow_it"]
-    assert storage["status"] == "confirmed_exposure" and storage["severity"] == "high"
+    assert storage["status"] == "confirmed_exposure" and storage["severity"] == "critical"
     assert storage["review"]["verdict"] == "confirmed" and storage["review"]["preconditions"] == []
     assert db.planner["artifacts"][storage["artifact"]]["confidence"] == "confirmed"
     # Declined: kept as a lead to check on an inferred record, with the reviewer's reason attached.
@@ -880,7 +881,7 @@ def test_review_command_rechecks_exposures_the_analyst_confirmed_earlier(case, m
     assert findings[ids["forbidden"]]["review"]["by"] == "evidence gate"
     assert findings[ids["default"]]["status"] == "unverified"
     assert findings[ids["default"]]["history"][-1]["by"] == "reviewer"
-    assert findings[ids["backups"]]["status"] == "confirmed_exposure" and findings[ids["backups"]]["severity"] == "medium"
+    assert findings[ids["backups"]]["status"] == "confirmed_exposure" and findings[ids["backups"]]["severity"] == "high"
     assert findings[ids["operator"]]["status"] == "confirmed_exposure" and "review" not in findings[ids["operator"]]
     assert SweepStore(case).rows("SELECT role FROM invocation_records")[0]["role"] == "reviewer"
     # Nothing is reviewed twice.

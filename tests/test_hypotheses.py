@@ -194,7 +194,7 @@ def test_a_check_confirms_only_with_an_excerpt_from_its_own_evidence(case):
     db = Investigation(case)
     rows = {db.planner["artifacts"][row["artifact"]]["facts"]["check"]["target"]: row
             for row in db.findings["findings"].values()}
-    assert rows[real]["status"] == "confirmed_exposure" and rows[real]["severity"] == "high"
+    assert rows[real]["status"] == "confirmed_exposure" and rows[real]["severity"] == "critical"
     assert rows[real]["check"]["state"] == "confirmed"
     assert rows[other]["status"] == "unverified" and rows[other]["check"]["state"] == "inconclusive"
     assert "excerpt is not in the check's served evidence" in rows[other]["check"]["reason"]

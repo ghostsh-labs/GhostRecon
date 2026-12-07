@@ -47,7 +47,7 @@ EXPOSURE_PATHS = {
 }
 # Never store a preview of these bodies: they are where raw secrets live. /.env keeps variable names only.
 SENSITIVE = {"/.env", "/actuator/env", "/phpinfo.php", "/debug/vars", "/server-status"}
-SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3}
+SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 
 # Published Cloudflare and Fastly edge ranges. Other CDNs are recognized through InternetDB tags and ASNs.
 CDN_RANGES = tuple(ipaddress.ip_network(value) for value in (

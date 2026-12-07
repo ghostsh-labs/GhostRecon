@@ -5,6 +5,7 @@ import {assetSummaries, findingTier, node} from "./lineage-graph.js";
 const STATUSES = ["unverified", "confirmed_exposure", "remediated", "false_positive"];
 // [tier, heading, open by default]
 const SECTIONS = [
+  ["critical", "Critical", true],
   ["high", "High", true],
   ["medium", "Medium", true],
   ["low", "Low", true],
@@ -12,7 +13,7 @@ const SECTIONS = [
   ["info", "Informational: normal server behaviour and unchecked references", false],
   ["closed", "Closed: ruled out by a check, remediated or false positive", false],
 ];
-const BADGE = {high: "HIGH", medium: "MED", low: "LOW", lead: "CHECK", info: "INFO", closed: "CLOSED"};
+const BADGE = {critical: "CRITICAL", high: "HIGH", medium: "MED", low: "LOW", lead: "CHECK", info: "INFO", closed: "CLOSED"};
 const CATEGORY = {leaked_credential: "Leaked credential", exposed_service: "Exposed service",
   dangling_dns: "Dangling DNS (possible takeover)", exposed_storage: "Exposed storage", shadow_it: "Shadow IT",
   infrastructure_link: "Infrastructure link", weak_email_posture: "Weak email posture",
@@ -20,6 +21,29 @@ const CATEGORY = {leaked_credential: "Leaked credential", exposed_service: "Expo
 const IMPACT = {data: "exposes data", control: "gives control of a resource", information: "reveals information only",
   none: "shows no exposure"};
 const WEB_HOSTS = 12;
+// The board under the panel title: one box per set, lit in its colour when anything is in it. Each severity also
+// has its own shape, so a box never relies on colour alone. [tier, label, shape, note when empty]
+const BOARD = [
+  ["critical", "Critical", "octagon", "None found"],
+  ["high", "High", "triangle", "None found"],
+  ["medium", "Medium", "diamond", "None found"],
+  ["low", "Low", "circle", "None found"],
+  ["lead", "To check", "question", "Nothing waiting"],
+  ["info", "Informational", "info", "Nothing recorded"],
+  ["closed", "Closed", "check", "Nothing closed"],
+];
+const SHAPES = {
+  octagon: "M5.4 1.5h5.2l3.9 3.9v5.2l-3.9 3.9H5.4l-3.9-3.9V5.4z",
+  triangle: "M8 1.6 15 14.2H1z",
+  diamond: "M8 1.2 14.8 8 8 14.8 1.2 8z",
+  circle: "M8 1.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 0-13z",
+};
+const MARKS = {
+  question: "M6.1 6.3a1.95 1.95 0 1 1 2.7 1.8c-.5.2-.8.6-.8 1.1v.5M8 11.3v.4",
+  info: "M8 7.3v4.1M8 4.7v.4",
+  check: "M5 8.3l2.1 2.1L11.2 6",
+};
+const SVG = "http://www.w3.org/2000/svg";
 
 const words = value => String(value ?? "").replaceAll("_", " ");
 const factsOf = item => item?.facts && typeof item.facts === "object" && !Array.isArray(item.facts) ? item.facts : {};
@@ -218,7 +242,7 @@ function counts(entries) {
 }
 
 function headline(found, assets) {
-  const parts = [["high", "high"], ["medium", "medium"], ["low", "low"], ["lead", "to check"]]
+  const parts = [["critical", "critical"], ["high", "high"], ["medium", "medium"], ["low", "low"], ["lead", "to check"]]
     .filter(([level]) => found[level]).map(([level, label]) => found[level] + " " + label);
   const scope = plural(assets.length, "asset");
   return parts.length ? parts.join(" · ") + " across " + scope : assets.length
@@ -294,10 +318,81 @@ function surface(container, state, assets, show) {
   if (web.length > WEB_HOSTS) container.append(node("p", "+" + (web.length - WEB_HOSTS) + " more on the map"));
 }
 
+function icon(shape) {
+  const mark = document.createElementNS(SVG, "svg");
+  mark.setAttribute("viewBox", "0 0 16 16");
+  mark.setAttribute("aria-hidden", "true");
+  mark.classList.add("tile-icon");
+  const outline = document.createElementNS(SVG, "path");
+  outline.setAttribute("d", SHAPES[shape] || SHAPES.circle);
+  outline.classList.add("tile-shape");
+  const inner = document.createElementNS(SVG, "path");
+  inner.setAttribute("d", MARKS[shape] || "M8 4.6v4.1M8 11v.4"); // severities carry an exclamation mark
+  mark.append(outline, inner);
+  return mark;
+}
+
+// One box per set: how many, on how many assets, and a click opens that section of the list.
+function board(container, entries, found, list) {
+  container.replaceChildren();
+  const refuted = entries.filter(entry => entry.level === "closed" && entry.finding.check?.state === "refuted").length;
+  for (const [level, label, shape, empty] of BOARD) {
+    const count = found[level] || 0;
+    const rows = entries.filter(entry => entry.level === level);
+    const assets = new Set(rows.map(entry => entry.asset)).size;
+    let note = empty;
+    if (count && level === "closed") {
+      note = refuted === count ? "ruled out by checks" : refuted ? refuted + " ruled out by checks"
+        : "remediated or false positive";
+    } else if (count && level === "lead") note = "not yet confirmed";
+    else if (count) note = "on " + plural(assets, "asset");
+    const tile = node("button");
+    tile.type = "button";
+    tile.className = "tile";
+    tile.dataset.level = level;
+    tile.dataset.lit = String(count > 0);
+    tile.disabled = !count;
+    tile.setAttribute("aria-label", label + ": " + count + ", " + note + (count ? ". Show them" : ""));
+    const head = node("span");
+    head.className = "tile-head";
+    head.append(icon(shape), node("span", label));
+    const value = node("span", count.toLocaleString());
+    value.className = "tile-count";
+    const caption = node("span", note);
+    caption.className = "tile-note";
+    tile.append(head, value, caption);
+    tile.onclick = () => {
+      const section = list.querySelector(`.finding-section[data-level="${level}"]`);
+      if (!section) return;
+      section.open = true;
+      section.scrollIntoView({behavior: "smooth", block: "start"});
+      section.classList.remove("is-flash");
+      void section.offsetWidth; // restart the highlight when the same box is clicked twice
+      section.classList.add("is-flash");
+    };
+    container.append(tile);
+  }
+}
+
+// Where the hypothesis checks stand, in one line under the board.
+function tally(container, entries) {
+  const states = {};
+  for (const entry of entries) {
+    const state = entry.finding.check?.state;
+    if (typeof state === "string") states[state] = (states[state] || 0) + 1;
+  }
+  const open = (states.open || 0) + (states.inconclusive || 0) + (states.pending || 0) + (states.needs_scope || 0);
+  container.hidden = !Object.keys(states).length;
+  container.textContent = container.hidden ? "" : "Hypothesis checks: " + [
+    (states.confirmed || 0) + " confirmed", (states.refuted || 0) + " ruled out", open + " open",
+    states.pending ? states.pending + " waiting to run" : "",
+    states.needs_scope ? states.needs_scope + " need scope approval" : ""].filter(Boolean).join(" · ");
+}
+
 function markdown(caseName, found, assets, entries) {
   const clean = value => String(value ?? "").replace(/[\r\n\t]+/g, " ").replace(/[\\<>*_[\]\x60]/g, "\\$&");
   const lines = ["# Findings: " + clean(caseName), "", headline(found, assets), ""];
-  for (const [level, heading] of SECTIONS.slice(0, 3)) {
+  for (const [level, heading] of SECTIONS.slice(0, 4)) {
     const rows = entries.filter(entry => entry.level === level);
     if (!rows.length) continue;
     lines.push("## " + heading, "");
@@ -319,7 +414,9 @@ export function renderFindings(panel, state, post, refresh, report, show, caseNa
   const {assets, entries} = collect(state);
   const found = counts(entries);
   panel.querySelector("#findings-summary").textContent = headline(found, assets);
-  panel.dataset.severity = ["high", "medium", "low"].find(level => found[level]) || "";
+  panel.dataset.severity = ["critical", "high", "medium", "low"].find(level => found[level]) || "";
+  board(panel.querySelector("#severity"), entries, found, list);
+  tally(panel.querySelector("#check-tally"), entries);
   list.replaceChildren();
   if (!entries.length) list.append(node("p", "No exposure findings yet."));
   for (const [level, heading, open] of SECTIONS) {
