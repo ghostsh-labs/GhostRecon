@@ -75,6 +75,10 @@ NO_ANSWER = re.compile(r"No DNS address|returned no result|failed to resolve|NXD
 # Refusals by the case scope. They are about one target and the scope it has today: never a sign the tool is broken,
 # and never final across sweeps, since the operator may widen the scope.
 SCOPE_REFUSAL = re.compile(r"outside investigation scope|needs scope approval", re.I)
+# Failures a later sweep may answer differently, so each is tried once per sweep rather than written off: the scope
+# can widen, and a missing intermediate certificate is now fetched (older sweeps recorded these as final).
+RETRY_LATER = re.compile(SCOPE_REFUSAL.pattern + r"|unable to get (?:local )?issuer certificate|"
+                         r"unable to verify the first certificate", re.I)
 ENVIRONMENT = re.compile(r"sudo: a password is required|is not installed|not on PATH|command not found|"
                          r"Permission denied|password is required", re.I)
 # Shared CDN edges: scanning these addresses probes the CDN, not the organization's own servers.
@@ -1168,8 +1172,8 @@ class Sweep:
         blocked, shown, transient, latest = set(), {}, {}, {}
         for row in self.store.failures():
             pair = (row["tool"], row["target"])
-            if SCOPE_REFUSAL.search(row["message"]) and row["run_id"] != self.run_id:
-                continue  # judged again by validate() against today's scope
+            if RETRY_LATER.search(row["message"]) and row["run_id"] != self.run_id:
+                continue  # judged again this sweep: today's scope, today's certificate handling
             if TRANSIENT.search(row["message"]):
                 if row["run_id"] == self.run_id:
                     transient[pair] = transient.get(pair, 0) + 1

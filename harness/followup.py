@@ -131,6 +131,7 @@ def verify(network, url):
                         if key.lower() in {"server", "x-powered-by", "content-security-policy",
                                            "strict-transport-security", "x-frame-options", "access-control-allow-origin"}}
     facts["body_snippet"] = snippet(text)
+    facts.update(network.chain_facts(host))
     web_posture.annotate(facts, status, headers, body)
     return observation(host, exchange, facts)
 
@@ -191,7 +192,8 @@ def exposures(network, host):
     summary = {"host": host, "address": str(address), "baseline_status": baseline[0], "baseline": page,
                "catch_all": 200 <= baseline[0] < 300,
                "checked": checked, "exposed": [obs[0]["path"] for obs in found if obs[0].get("signature_matched")],
-               "debug_pages": [obs[0]["path"] for obs in found if obs[0].get("disclosure")]}
+               "debug_pages": [obs[0]["path"] for obs in found if obs[0].get("disclosure")],
+               **network.chain_facts(host)}
     return found, summary
 
 

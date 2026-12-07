@@ -48,6 +48,21 @@ ARCHIVE_FILES = (".bak", ".old", ".orig", ".save", ".swp", ".sql", ".zip", ".tar
                  ".xlsx", ".db", ".sqlite", ".pem", ".key")
 ARCHIVE_PATH = re.compile(r"/[A-Za-z0-9_./-]{0,240}")
 MAX_ARCHIVE_REFERENCES = 25
+# A server that leaves its intermediate certificate out of the handshake fails strict verification with "unable to
+# get local issuer certificate" (20), or 21 for a lone leaf; 2 means a certificate higher up the chain still lacks
+# its issuer (a newer root reached through a cross-signed certificate). Browsers fetch the missing issuer from the URL the
+# certificate names (Authority Information Access, caIssuers); GhostRecon does the same, then verifies the whole
+# chain to a trusted root. That URL comes from a certificate nobody has verified yet, so only these certificate
+# authority zones are ever contacted.
+MISSING_ISSUER = {2, 20, 21}
+CA_ISSUER_ZONES = ("amazontrust.com", "buypass.no", "certum.pl", "comodoca.com", "digicert.com", "entrust.net",
+                   "geotrust.com", "globalsign.com", "godaddy.com", "identrust.com", "lencr.org", "letsencrypt.org",
+                   "microsoft.com", "pki.goog", "quovadisglobal.com", "rapidssl.com", "sectigo.com", "ssl.com",
+                   "starfieldtech.com", "thawte.com", "trustwave.com", "usertrust.com")
+CA_ISSUERS_OID = bytes.fromhex("06082b06010505073002")  # id-ad-caIssuers
+PKCS7_SIGNED_OID = bytes.fromhex("06092a864886f70d010702")
+MAX_ISSUERS = 3  # issuer certificates fetched for one host, at most
+MAX_ISSUER_BYTES = 16384
 
 
 def request_timeout(host):
@@ -61,9 +76,55 @@ def retry_after(headers):
     return None
 
 
+def tls_context(extra=()):
+    """The default verifying context, plus fetched intermediates as path-building helpers. Partial chains are
+    turned off with them, so a fetched certificate can never stand in for a trusted root."""
+    context = ssl.create_default_context()
+    if extra:
+        context.verify_flags &= ~getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", 0)
+        for der in extra:
+            context.load_verify_locations(cadata=der)
+    return context
+
+
+def ca_issuers(der):
+    """The caIssuers URLs a DER certificate names in its Authority Information Access extension."""
+    urls = []
+    start = 0
+    while (found := der.find(CA_ISSUERS_OID, start)) != -1:
+        at = start = found + len(CA_ISSUERS_OID)
+        if der[at:at + 1] != b"\x86" or at + 2 > len(der):  # [6] uniformResourceIdentifier
+            continue
+        length, at = der[at + 1], at + 2
+        if length == 0x81 and at < len(der):
+            length, at = der[at], at + 1
+        elif length > 0x7f:
+            continue
+        value = der[at:at + length]
+        if len(value) == length and value.isascii():
+            urls.append(value.decode("ascii"))
+    return urls[:4]
+
+
+def issuer_location(url):
+    """(scheme, host, path) for a caIssuers URL on a known certificate authority's zone, else None."""
+    try:
+        parts = urlsplit(url)
+        host = domain(parts.hostname or "")
+        port = parts.port
+    except ValueError:
+        return None
+    path = parts.path or "/"
+    if (parts.scheme not in {"http", "https"} or parts.username or parts.password or port is not None
+            or parts.query or parts.fragment or not re.fullmatch(r"/[A-Za-z0-9._~%/-]{0,200}", path)
+            or not any(host == zone or host.endswith("." + zone) for zone in CA_ISSUER_ZONES)):
+        return None
+    return parts.scheme, host, path
+
+
 class PinnedHTTPS(http.client.HTTPSConnection):
-    def __init__(self, host, address):
-        super().__init__(host, port=443, timeout=request_timeout(host), context=ssl.create_default_context())
+    def __init__(self, host, address, extra=()):
+        super().__init__(host, port=443, timeout=request_timeout(host), context=tls_context(extra))
         self.address = address
 
     def __enter__(self):
@@ -81,11 +142,128 @@ class PinnedHTTPS(http.client.HTTPSConnection):
             raise
 
 
+class PinnedHTTP(http.client.HTTPConnection):
+    """Plain HTTP to a pinned address. Only used to fetch a public certificate authority's issuer certificate,
+    which is itself verified to a trusted root before anything relies on it."""
+
+    def __init__(self, host, address):
+        super().__init__(host, port=80, timeout=request_timeout(host))
+        self.address = address
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+
+    def connect(self):
+        self.sock = socket.create_connection((str(self.address), 80), timeout=self.timeout)
+
+
 class Network:
     def __init__(self, scope, mode, mark_request):
         self.scope = scope
         self.mode = mode
         self.mark_request = mark_request
+        self.chains = {}  # host -> intermediates fetched for it this run (empty: tried, nothing helped)
+        self.completed = {}  # host -> issuer URLs that completed its chain
+        self.issuers = {}  # issuer URL -> DER, or None when it could not be used
+
+    def connection(self, host, address):
+        """A connected, verified TLS connection to the pinned address. When the server leaves its intermediate out
+        of the handshake, the missing issuer is fetched once per host from the URL its certificate names, and the
+        handshake is verified again against the system's trusted roots."""
+        try:
+            return self.handshake(host, address, self.chains.get(host, ()))
+        except ssl.SSLCertVerificationError as error:
+            if error.verify_code not in MISSING_ISSUER or host in self.chains:
+                raise
+            self.chains[host] = ()
+            try:
+                current = self.server_certificate(host, address)
+            except OSError:
+                raise error from None
+            extra, used = [], []
+            for _ in range(MAX_ISSUERS):
+                fetched = self.issuer_of(current, host)
+                if fetched is None:
+                    raise
+                url, der = fetched
+                extra.append(der)
+                used.append(url)
+                try:
+                    self.mark_request()
+                    connection = self.handshake(host, address, extra)
+                except ssl.SSLCertVerificationError as again:
+                    if again.verify_code not in MISSING_ISSUER:
+                        raise
+                    current = der
+                    continue
+                self.chains[host], self.completed[host] = tuple(extra), used
+                return connection
+            raise
+
+    @staticmethod
+    def handshake(host, address, extra):
+        connection = PinnedHTTPS(host, address, extra) if extra else PinnedHTTPS(host, address)
+        try:
+            connection.connect()
+        except BaseException:
+            connection.close()
+            raise
+        return connection
+
+    def server_certificate(self, host, address):
+        """The leaf certificate the server sends, read without verification only to find its issuer URL. The
+        handshake ends there: nothing is requested on this connection."""
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        self.mark_request()
+        with socket.create_connection((str(address), 443), timeout=request_timeout(host)) as raw:
+            with context.wrap_socket(raw, server_hostname=host) as sock:
+                return sock.getpeercert(binary_form=True) or b""
+
+    def issuer_of(self, der, subject):
+        """(URL, DER) of the first usable issuer certificate ``der`` names, else None."""
+        for url in ca_issuers(der):
+            if url not in self.issuers:
+                self.issuers[url] = self.issuer_certificate(url, subject)
+            if self.issuers[url]:
+                return url, self.issuers[url]
+        return None
+
+    def issuer_certificate(self, url, subject):
+        """One GET of a certificate authority's issuer certificate: DER or PEM, at most 16 KB, no redirects."""
+        location = issuer_location(url)
+        if location is None:
+            return None
+        scheme, host, path = location
+        try:
+            address = self.provider_address(host, subject)
+            self.mark_request()
+            pinned = PinnedHTTP(host, address) if scheme == "http" else PinnedHTTPS(host, address)
+            with pinned as connection:
+                connection.request("GET", path, headers={"User-Agent": "GhostRecon/1", "Accept-Encoding": "identity"})
+                with connection.getresponse() as response:
+                    body = response.read(MAX_ISSUER_BYTES + 1) if response.status == 200 else b""
+            if body.startswith(b"-----BEGIN CERTIFICATE-----"):
+                body = ssl.PEM_cert_to_DER_cert(body.decode("ascii"))
+            if not body.startswith(b"\x30") or len(body) > MAX_ISSUER_BYTES or PKCS7_SIGNED_OID in body[:64]:
+                return None
+            ssl.create_default_context().load_verify_locations(cadata=body)  # parses, or raises
+            return body
+        except (OSError, ValueError, http.client.HTTPException):
+            return None
+
+    def chain_facts(self, host):
+        """Evidence that the server's certificate chain was incomplete and how it was completed."""
+        if not self.completed.get(host):
+            return {}
+        return {"tls_chain": {"complete": False, "issuers_fetched": self.completed[host][:MAX_ISSUERS],
+                              "note": "The server does not send its intermediate certificate, so strict clients "
+                                      "fail to connect. GhostRecon fetched it from the issuer URL in the "
+                                      "certificate and verified the chain to a trusted root."}}
 
     def provider_address(self, host, subject):
         zone = {"web.archive.org": "archive.org", "stat.ripe.net": "ripe.net",
@@ -124,8 +302,9 @@ class Network:
             else:
                 raise ValueError("Credentials are restricted to fixed provider endpoints")
         self.mark_request()
-        deadline = time.monotonic() + request_timeout(host)
-        with PinnedHTTPS(host, address) as connection:
+        with self.connection(host, address) as connection:
+            # The reading budget starts once the connection is verified, so completing a chain never eats into it.
+            deadline = time.monotonic() + request_timeout(host)
             connection.request(method, path, headers=headers)
             with connection.getresponse() as response:
                 # A redirect is an observation. The client never follows its Location.
@@ -260,8 +439,7 @@ class Network:
         self.require_active(host)
         self.scope.require_address(host, address)
         self.mark_request()
-        with PinnedHTTPS(host, address) as connection:
-            connection.connect()
+        with self.connection(host, address) as connection:
             sock = connection.sock
             return sock.getpeercert(), sock.getpeercert(binary_form=True), sock.version()
 

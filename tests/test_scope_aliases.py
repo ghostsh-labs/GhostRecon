@@ -46,11 +46,15 @@ def test_refusals_about_one_host_never_take_a_tool_out_of_the_sweep(case, messag
     assert not any(row["summary"].startswith("Disabled") for row in activity(case))
 
 
-def test_a_scope_refusal_is_judged_again_in_the_next_sweep(case):
-    # The operator may widen the scope between sweeps, so a refusal is never a final answer for the pair.
+@pytest.mark.parametrize("message", [
+    # The operator may widen the scope between sweeps.
+    "now.example.test is an alias for x.service-now.com, which is outside investigation scope",
+    # Sweeps before missing intermediates were fetched recorded this as final.
+    "TLS certificate verification failed: unable to get local issuer certificate",
+])
+def test_a_failure_a_later_sweep_may_answer_is_tried_again_in_the_next_sweep(case, message):
     record(case, "ct", "example.test", ["now.example.test"])
-    refusal = ValueError("now.example.test is an alias for x.service-now.com, which is outside investigation scope")
-    tools = Tools(case, {("exposures", "now.example.test"): refusal})
+    tools = Tools(case, {("exposures", "now.example.test"): ValueError(message)})
     sweep(case, Planner([[{"tool": "exposures", "target": "now.example.test"}], []]), tools, mode="active")
     tools.produces = {}
     sweep(case, Planner([[{"tool": "exposures", "target": "now.example.test"}], []]), tools, mode="active")

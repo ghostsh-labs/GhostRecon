@@ -294,6 +294,7 @@ def tls_observation(network, host, address):
               "sans": sorted(set(sans))[:100], "hostnames": names[:100], "not_after": cert.get("notAfter", ""),
               "subject": list(cert.get("subject", ())), "issuer": list(cert.get("issuer", ()))}
     fields.update(certificate_pivots(der))
+    fields.update(network.chain_facts(host))
     identities = [value for key in ("subject", "issuer") for group in fields[key] for _, value in group]
     known = [value for _, value in detect("\n".join(identities))]
     return clean_facts(fields, known), sha256, [], host
