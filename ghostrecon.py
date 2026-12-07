@@ -16,7 +16,7 @@ import time
 import traceback
 from pathlib import Path
 
-from harness import (batch, brief, cases, dns_records, followup, ioc_export, orgs, overlaps, pivots,
+from harness import (batch, brief, cases, checks, dns_records, followup, ioc_export, orgs, overlaps, pivots,
                      planner_context, reasoning, run_delta, stix, sweep_engine, takeover, vulns)
 from harness.collectors import (active_probe, github_leaks, github_remote, infra_history, ioc_enrich, kali_runner,
                                 kali_wrappers, tenant_passive)
@@ -306,6 +306,8 @@ def observe(db, edge, platform, facts, sha256, rows=()):
                                               "sha256_of_evidence": sha256, **row})
         if key[1]:
             known[key] = credential
+        if row.get("secret_type") == "session_cookie":
+            continue  # issued to every visitor: kept on the evidence, never a finding to triage
         findings.append(db.finding(credential, "leaked_credential"))
     return {"artifact": artifact, "findings": list(dict.fromkeys(findings))}
 
@@ -453,6 +455,7 @@ def record_case(catalog, slug, named, directory, writer):
         collection = run_delta.Collection(db, cases.stamp())
         db.run_id = collection.id
         result = writer(db)
+        checks.settle(db)  # a response this command recorded may already answer an open lead
         collection.finish(db, cases.stamp(), overlaps.for_case(catalog, slug) if named else [])
         db.save()
         if named:

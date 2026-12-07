@@ -260,5 +260,8 @@ def test_a_session_cookie_is_recorded_as_issued_not_leaked_and_never_becomes_a_l
         ghostrecon.observe(db, edge, "www.example.test", facts, sha256, rows)
         db.save()
     db = Investigation(case)
-    assert [row["category"] for row in db.findings["findings"].values()] == ["leaked_credential"]
+    # Kept on the evidence, never a finding to triage or a lead to chase.
+    assert [row["secret_type"] for row in db.planner["artifacts"].values() if row.get("secret_type")] == [
+        "session_cookie"]
+    assert db.findings["findings"] == {}
     assert sweep_engine.collect_leads(db, "example.test", set(), set()) == []

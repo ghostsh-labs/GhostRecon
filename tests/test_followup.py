@@ -445,7 +445,9 @@ def test_analyst_confirmation_requires_a_verbatim_excerpt_from_stored_evidence(c
     assert findings["exposed_service"]["history"][-1]["by"] == "analyst (excerpt verified), reviewer agreed"
     assert findings["exposed_service"]["severity"] == "low"  # information only, whatever the category
     assert db.planner["artifacts"][findings["exposed_service"]["artifact"]]["confidence"] == "confirmed"
-    assert findings["shadow_it"]["status"] == "unverified"
-    assert db.planner["artifacts"][findings["shadow_it"]["artifact"]]["confidence"] == "inferred"
+    # The made-up excerpt is downgraded, and with no check that could settle it the claim is kept as a note.
+    assert "shadow_it" not in findings
+    assert any(artifact.get("facts", {}).get("note") == "made up" and artifact["confidence"] == "inferred"
+               for artifact in db.planner["artifacts"].values())
     rows = SweepStore(case).activity_since(0, 500)
     assert any(row["summary"].startswith("Downgraded a 'confirmed' exposure") for row in rows)

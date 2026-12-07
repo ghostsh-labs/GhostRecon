@@ -41,6 +41,27 @@ ACTION = re.compile(r"(?i)(?:^|[/_.-])(?:delete|remove|destroy|drop|reset|logout
                     r"truncate|wipe|kill|shutdown|restart|reboot|cancel|unsubscribe|revoke|disable|deactivate)"
                     r"(?:$|[/_.-])")
 MAX_ROUTES = 15
+# The same verbs at the start of a CamelCase or camelCase segment: AddAttachments, removeImage, ExecuteWorkflow.
+ACTION_WORDS = {"delete", "remove", "destroy", "drop", "reset", "logout", "signout", "purge", "truncate", "wipe",
+                "kill", "shutdown", "restart", "reboot", "cancel", "unsubscribe", "revoke", "disable", "deactivate",
+                "add", "create", "insert", "update", "edit", "modify", "save", "submit", "send", "post", "put",
+                "upload", "import", "execute", "exec", "run", "start", "stop", "trigger", "approve", "reject",
+                "register", "assign", "unassign", "link", "unlink", "move", "rename", "set", "change", "enable",
+                "activate", "archive", "restore", "publish", "unpublish", "invite", "transfer", "pay", "charge",
+                "refund", "process", "generate", "sync", "clear", "flush", "lock", "unlock", "close"}
+CAMEL_WORD = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
+
+
+def action_named(path):
+    """True for a path that names an action rather than a resource: /users/delete, /api/RemoveImageRequest,
+    /api/v1/sign-out. GhostRecon only reads; it never sends a request whose name says it changes something."""
+    if ACTION.search(path):
+        return True
+    for token in re.split(r"[/_.\-]+", path):
+        words = CAMEL_WORD.findall(token)
+        if token and (token.lower() in ACTION_WORDS or (words and words[0].lower() in ACTION_WORDS)):
+            return True
+    return False
 
 
 class Title(HTMLParser):
@@ -200,7 +221,7 @@ def api_routes(host, text):
     for path in ROUTE_LITERAL.findall(text):
         segments = path.lower().split("/")
         if ("//" in path or "/../" in path + "/" or not ROUTE_SEGMENTS.intersection(segments[1:4])
-                or path.lower().endswith(STATIC) or ACTION.search(path) or not SAFE_PATH.fullmatch(path)):
+                or path.lower().endswith(STATIC) or action_named(path) or not SAFE_PATH.fullmatch(path)):
             continue
         routes.add(f"https://{authority}{path}")
         if len(routes) == MAX_ROUTES:

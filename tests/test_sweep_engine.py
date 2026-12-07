@@ -375,18 +375,23 @@ def test_analyzer_records_only_inferred_observations_and_unverified_leads(case):
                                   "note": "staging naming suggests a pre-production host"},
                                  {"artifact": "f" * 64, "relationship": "environment_hint", "note": "unknown id"},
                                  {"artifact": confirmed, "relationship": "confirmed_vulnerability", "note": "no"}],
-                "exposures": [{"artifact": confirmed, "category": "shadow_it", "note": "unmanaged staging host"},
+                "exposures": [{"artifact": confirmed, "category": "shadow_it", "note": "unmanaged staging host",
+                               "check": {"tool": "dnsx", "target": "staging.example.test"}},
+                              # No check GhostRecon could run: kept as a note, never a lead to chase.
+                              {"artifact": confirmed, "category": "shadow_it", "note": "who owns this name?"},
                               {"artifact": confirmed, "category": "leaked_credential", "note": "not allowed"}]}
 
     planner = Planner([[{"tool": "ct", "target": "example.test"}], []], analysis=analysis)
     result = sweep(case, planner, tools, analyze=True)
     db = Investigation(case)
     inferred = [artifact for artifact in db.planner["artifacts"].values() if artifact["confidence"] == "inferred"]
-    assert sorted(item["relationship"] for item in inferred) == ["environment_hint", "exposure_lead"]
+    assert sorted(item["relationship"] for item in inferred) == ["environment_hint", "environment_hint",
+                                                                 "exposure_lead"]
     confirmed_ids = {uid for uid, artifact in db.planner["artifacts"].items() if artifact["confidence"] == "confirmed"}
     assert all(item["related"] in confirmed_ids for item in inferred)
     (finding_id, finding), = db.findings["findings"].items()
     assert finding["category"] == "shadow_it" and finding["status"] == "unverified"
+    assert finding["check"]["tool"] == "dnsx" and finding["check"]["state"] == "pending"
     with pytest.raises(ValueError, match="requires a recorded observation"):
         db.triage(finding_id, "confirmed_exposure", False)
     assert result["new_exposures"] == 1

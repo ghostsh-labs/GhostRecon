@@ -149,6 +149,14 @@ def exposures(network, host):
     address, exchange = guarded_get(network, host, probe_path)
     status, headers, body = exchange
     baseline = (status, header(headers, "content-type").split(";")[0].strip().lower(), len(body))
+    # The page the host serves for a path that cannot exist. When it is a 2xx, the host answers every path with
+    # it, and checks.py treats the same page elsewhere on this host as that catch-all, never as content.
+    page = {"status": status, "content_type": baseline[1][:80], "length": len(body)}
+    if "html" in baseline[1]:
+        title = Title()
+        title.feed(text_of(body)[:200000])
+        if title.text:
+            page["title"] = " ".join("".join(title.text).split())[:200]
     found, checked = [], []
     # Debug pages usually show on error responses, which the path checks below skip. The not-found page and the
     # first error page that shows one are recorded; one record per run is enough to make the point.
@@ -161,6 +169,8 @@ def exposures(network, host):
         status, headers, body = exchange
         content_type = header(headers, "content-type").split(";")[0].strip().lower()[:80]
         checked.append({"path": path, "status": status})
+        if body and status not in (404, 410) and status < 500 and soft_404(baseline, status, content_type, len(body)):
+            checked[-1]["catch_all_page"] = True  # same answer as the random path: nothing here
         if status in (404, 410) or status >= 500 or not body or soft_404(baseline, status, content_type, len(body)):
             if not disclosed:
                 disclosed = error_page(host, address, path, exchange)
@@ -178,7 +188,8 @@ def exposures(network, host):
             facts["preview"] = snippet(text)
         web_posture.annotate(facts, status, headers, body)
         found.append(observation(host, exchange, facts))
-    summary = {"host": host, "address": str(address), "baseline_status": baseline[0],
+    summary = {"host": host, "address": str(address), "baseline_status": baseline[0], "baseline": page,
+               "catch_all": 200 <= baseline[0] < 300,
                "checked": checked, "exposed": [obs[0]["path"] for obs in found if obs[0].get("signature_matched")],
                "debug_pages": [obs[0]["path"] for obs in found if obs[0].get("disclosure")]}
     return found, summary

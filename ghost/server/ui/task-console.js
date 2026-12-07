@@ -10,7 +10,7 @@ const SECTIONS = [
   ["low", "Low", true],
   ["lead", "To check: hypotheses that neither the evidence nor the reviewer confirmed", false],
   ["info", "Informational: normal server behaviour and unchecked references", false],
-  ["closed", "Closed: remediated or false positive", false],
+  ["closed", "Closed: ruled out by a check, remediated or false positive", false],
 ];
 const BADGE = {high: "HIGH", medium: "MED", low: "LOW", lead: "CHECK", info: "INFO", closed: "CLOSED"};
 const CATEGORY = {leaked_credential: "Leaked credential", exposed_service: "Exposed service",
@@ -69,7 +69,24 @@ function describe(finding, artifact, seed) {
       page && "“" + page + "”", facts.auth_wall ? "behind an auth wall" : ""].filter(Boolean).join(" · ");
   // An exposure means content was served; one confirmed on an error page predates the 2xx gate and needs a look.
   const doubtful = finding.status === "confirmed_exposure" && status !== null && (status < 200 || status >= 300);
-  return {title, detail, doubtful, review: reviewed(finding)};
+  return {title, detail, doubtful, review: [checked(finding), reviewed(finding)].filter(Boolean).join(". ")};
+}
+
+// Where the lead's test stands: pending, ruled out, confirmed, or open and why.
+function checked(finding) {
+  const check = finding.check;
+  if (!check || typeof check !== "object") return "";
+  const step = typeof check.tool === "string" && typeof check.target === "string" ? check.tool + " on " + check.target : "";
+  const reason = typeof check.reason === "string" && check.reason ? ": " + check.reason : "";
+  switch (check.state) {
+    case "pending": return step ? "Test pending: " + step : "";
+    case "needs_scope": return "Its test needs scope approval" + reason;
+    case "refuted": return "Ruled out" + (step ? " by " + step : "") + reason;
+    case "confirmed": return step ? "Tested with " + step : "";
+    case "open": return "Checked" + (step ? " with " + step : "") + reason;
+    case "inconclusive": return "Tested" + (step ? " with " + step : "") + ", inconclusive" + reason;
+    default: return "";
+  }
 }
 
 // The skeptical second pass, in one line: what it decided, what an outsider gets and needs, and why.
