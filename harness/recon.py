@@ -231,7 +231,9 @@ class Network:
             destination = aliases[chain[-1]]
             if destination in chain:
                 raise ValueError("DNS alias cycle")
-            self.require_active(destination)
+            if self.scope.excluded(destination) or not self.scope.includes(destination):
+                # The requests would reach whoever runs the alias target, usually a third-party service.
+                raise ValueError(f"{chain[-1]} is an alias for {destination}, which is outside investigation scope")
             chain.append(destination)
         return chain
 

@@ -132,7 +132,9 @@ def test_verify_refuses_a_cname_chain_that_leaves_scope(case, monkeypatch, capsy
     web = Web({"cdn.evil.test": ["1.1.1.1"]}, cnames={"www.example.test": "cdn.evil.test"})
     monkeypatch.setattr(Network, "request", web)
     assert run(case, "verify", "--url", "https://www.example.test/", "--mode", "active") == 1
-    assert "outside investigation scope" in capsys.readouterr().err
+    error = capsys.readouterr().err
+    assert "www.example.test is an alias for cdn.evil.test, which is outside investigation scope" in error
+    assert "only if your authorization covers that service" in error and web.requests == []
     assert web.requests == []
 
 

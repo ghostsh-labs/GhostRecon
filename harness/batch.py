@@ -62,12 +62,44 @@ def checked_hosts(db, tool):
     return done
 
 
+# Pivot sources whose facts name a host's CNAME targets, and the fact that holds them.
+ALIAS_FACTS = {"dns": "hostnames", "run-dnsx": "hostnames", "import-dnsx": "hostnames", "takeover": "cname_chain"}
+
+
+def aliases(db):
+    """{host: [CNAME targets]} as recorded by DNS lookups, dnsx and the takeover check."""
+    planner = db.planner
+    found = {}
+    for artifact in planner["artifacts"].values():
+        facts = artifact.get("facts")
+        pivot = planner["pivots"].get(artifact.get("pivot"))
+        if artifact.get("confidence") != "confirmed" or not isinstance(facts, dict) or not pivot:
+            continue
+        key = ALIAS_FACTS.get(pivot["source"])
+        seed = planner["seeds"].get(pivot["seed"], {})
+        if not key or seed.get("kind") != "domain" or not isinstance(facts.get(key), list):
+            continue
+        host = clean_domain(seed["value"])
+        names = found.setdefault(host, [])
+        for value in facts[key]:
+            if isinstance(value, str) and (name := clean_domain(value)) and name != host and name not in names:
+                names.append(name)
+    return {host: names for host, names in found.items() if names}
+
+
+def offscope_alias(scope, recorded, host):
+    """The first CNAME target of ``host`` the scope does not cover: active requests to the host would reach it."""
+    return next((name for name in recorded.get(host, ()) if scope.excluded(name) or not scope.includes(name)), None)
+
+
 def pending_hosts(db, scope, tool, *, root=None, force=False):
     """(hosts to check, number skipped because the tool already checked them)."""
     hosts = [host for host in inventory(db, root) if not scope.excluded(host)]
     if tool in {"httpx", "probe"} or root is None:
-        # Active tools only touch authorized hosts; without a root, the scope itself defines the estate.
-        hosts = [host for host in hosts if scope.includes(host)]
+        # Active tools only touch authorized hosts; without a root, the scope itself defines the estate. A host that
+        # is an alias for a third party's name outside scope would send the requests to that party's servers.
+        recorded = aliases(db)
+        hosts = [host for host in hosts if scope.includes(host) and not offscope_alias(scope, recorded, host)]
     if force:
         return hosts, 0
     done = checked_hosts(db, tool)

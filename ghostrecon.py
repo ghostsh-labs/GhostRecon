@@ -1311,6 +1311,8 @@ def start_sweep(args, catalog, slug, named, directory, scope_path):
 
 SCOPE_HINT = (". Authorize the target with: ghostrecon.py scope add HOST_OR_CIDR "
               "(add --case SLUG for a named case; *.example.org covers subdomains).")
+ALIAS_HINT = (". Requests would reach that service's servers, not the target's. Add the alias target with "
+              "ghostrecon.py scope add only if your authorization covers that service.")
 
 
 def describe_error(error):
@@ -1338,7 +1340,9 @@ def describe_error(error):
         reason = f"Malformed HTTP response ({type(error).__name__}). Retry later."
     else:
         reason = str(error) or type(error).__name__
-        if "outside investigation scope" in reason:
+        if "is an alias for" in reason:
+            reason = reason.rstrip(".") + ALIAS_HINT
+        elif "outside investigation scope" in reason:
             reason = reason.rstrip(".") + SCOPE_HINT
     return " ".join(scrub(reason).split())[:400]
 
