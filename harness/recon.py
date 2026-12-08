@@ -182,7 +182,10 @@ class Network:
             try:
                 current = self.server_certificate(host, address)
             except OSError:
-                raise error from None
+                # A dropped or refused connection is not an answer about the chain: report it as the connection
+                # failure it is (the sweep retries those after a cooldown) and let a later request try again.
+                del self.chains[host]
+                raise
             extra, used = [], []
             for _ in range(MAX_ISSUERS):
                 fetched = self.issuer_of(current, host)

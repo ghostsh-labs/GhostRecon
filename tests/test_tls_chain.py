@@ -161,6 +161,22 @@ def test_no_usable_issuer_keeps_the_original_error_and_is_not_retried(network, s
     assert server == ["http://evil.test/x.crt"] and len(Server.log) == 2  # one attempt per host and run
 
 
+def test_a_dropped_connection_while_reading_the_certificate_is_a_connection_failure(network, server, monkeypatch):
+    reads = []
+
+    def flaky(self, host, address):
+        reads.append(host)
+        if len(reads) == 1:
+            raise ConnectionResetError(104, "Connection reset by peer")
+        return aia(LEAF_URL)
+
+    monkeypatch.setattr(recon.Network, "server_certificate", flaky)
+    with pytest.raises(ConnectionResetError):
+        network.connection("gliaccess.example.test", recon.ip("47.19.54.151"))
+    assert network.connection("gliaccess.example.test", recon.ip("47.19.54.151")).extra == (b"INTERMEDIATE",)
+    assert len(reads) == 2 and server == [LEAF_URL]
+
+
 def test_other_verification_failures_are_never_worked_around(network, server):
     Server.needs, Server.log = (), []
 
