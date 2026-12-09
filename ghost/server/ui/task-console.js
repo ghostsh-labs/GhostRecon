@@ -49,6 +49,13 @@ const words = value => String(value ?? "").replaceAll("_", " ");
 const factsOf = item => item?.facts && typeof item.facts === "object" && !Array.isArray(item.facts) ? item.facts : {};
 const plural = (count, word) => count + " " + word + (count === 1 ? "" : "s");
 
+// Within a severity, order by how directly an outsider reaches the finding — the same order as the fix list in
+// harness/priority.py (EXPOSURE_CLASS). Keep the two in step. A finding needing fewer preconditions comes first.
+const REACH = ["leaked_credential", "dangling_dns", "exposed_storage", "exposed_service", "vulnerable_software",
+  "shadow_it", "weak_email_posture", "infrastructure_link"];
+const reachRank = finding => (REACH.indexOf(finding.category) + 1 || REACH.length + 1) - 1;
+const preCount = finding => Array.isArray(finding.review?.preconditions) ? finding.review.preconditions.length : 0;
+
 // A finding as a reader wants it: what it is, where, and the one line of evidence behind it.
 function describe(finding, artifact, seed) {
   const facts = factsOf(artifact);
@@ -142,6 +149,8 @@ function collect(state) {
   const order = SECTIONS.map(([level]) => level);
   entries.sort((left, right) => order.indexOf(left.level) - order.indexOf(right.level) ||
     Number(right.finding.status === "confirmed_exposure") - Number(left.finding.status === "confirmed_exposure") ||
+    reachRank(left.finding) - reachRank(right.finding) ||
+    preCount(left.finding) - preCount(right.finding) ||
     Number(right.fresh) - Number(left.fresh) || left.asset.localeCompare(right.asset));
   return {assets, entries};
 }

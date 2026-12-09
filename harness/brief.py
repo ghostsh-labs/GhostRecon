@@ -4,7 +4,71 @@
 import html
 import json
 
+from . import priority
 from .secrets import scrub
+
+CATEGORY = {"leaked_credential": "Leaked credential", "exposed_service": "Exposed service",
+            "dangling_dns": "Dangling DNS (possible takeover)", "exposed_storage": "Exposed storage",
+            "shadow_it": "Shadow IT", "infrastructure_link": "Infrastructure link",
+            "weak_email_posture": "Weak email posture", "vulnerable_software": "Known-vulnerable version"}
+
+
+def category_label(value):
+    return CATEGORY.get(value, " ".join(str(value or "").split("_")))
+
+
+def asset_label(planner, artifact):
+    facts = artifact.get("facts") if isinstance(artifact.get("facts"), dict) else {}
+    for key in ("host", "url", "ip"):
+        if isinstance(facts.get(key), str) and facts[key]:
+            return facts[key]
+    if artifact.get("repo_or_url"):
+        return artifact["repo_or_url"]
+    pivot = planner["pivots"].get(artifact.get("pivot")) if isinstance(artifact.get("pivot"), str) else None
+    seed = planner["seeds"].get(pivot["seed"]) if pivot else None
+    return seed["value"] if seed else "unknown asset"
+
+
+def what(finding, artifact):
+    label = category_label(finding.get("category"))
+    facts = artifact.get("facts") if isinstance(artifact.get("facts"), dict) else {}
+    if finding.get("category") == "vulnerable_software" and isinstance(facts.get("product"), str):
+        return f"{label}: {facts['product']} {facts.get('version', '')}".strip()
+    if finding.get("category") == "exposed_service" and isinstance(facts.get("path"), str) and facts["path"] not in ("", "/"):
+        return f"{label}: {facts['path']}"
+    return label
+
+
+def remediation(planner, findings):
+    """The fix-list section: findings in the order an outsider reaches them, most reachable first."""
+    entries = priority.ordered(findings, planner["artifacts"])
+    lines = ["## Remediation priority", "",
+             "Findings in the order an outsider reaches them — most reachable first. This ranks what the case "
+             "already recorded so the most exposed items are fixed first; it maps no one's actions and tests "
+             "nothing.", ""]
+    if not entries:
+        lines.append("No open findings to prioritise.")
+        return lines
+    reachable = [entry for entry in entries if entry["immediate"]]
+    lines.append(f"- **Reachable immediately:** {len(reachable)} confirmed finding(s) need no credential and no "
+                 "further step." if reachable else "- **Reachable immediately:** none — every open finding "
+                 "needs a credential, a precondition, or is still a lead to check.")
+    lines.append("")
+    confirmed = [entry for entry in entries if entry["tier"] in priority.RISKS]
+    leads = [entry for entry in entries if entry["tier"] not in priority.RISKS]
+    if confirmed:
+        lines.extend(table(("#", "Tier", "Asset", "Finding", "Why it ranks here")))
+        for index, entry in enumerate(confirmed, 1):
+            lines.append(row(index, entry["tier"].upper(), asset_label(planner, entry["artifact"]),
+                             what(entry["finding"], entry["artifact"]), entry["reason"]))
+    else:
+        lines.append("No confirmed exposures ranked.")
+    if leads:
+        lines.extend(["", "Leads still to check, in the same order:", ""])
+        for entry in leads:
+            lines.append(f"- {cell(category_label(entry['finding'].get('category')))} on "
+                         f"{cell(asset_label(planner, entry['artifact']))} — {cell(entry['reason'])}")
+    return lines
 
 
 def cell(value):
@@ -75,6 +139,7 @@ def render(state, scope):
              "- Recorded modes **" + (modes or "No collection yet") + "**",
              "- Active allow list **" + (", ".join(cell(rule.value) for rule in scope.allow) or "empty") + "**",
              "- Exclusions **" + (", ".join(cell(rule.value) for rule in scope.exclude) or "empty") + "**",
+             "", *remediation(planner, findings),
              "", "## Confirmed artifacts", ""]
     confirmed = [(uid, item) for uid, item in artifacts.items() if item["confidence"] == "confirmed"]
     if confirmed:
