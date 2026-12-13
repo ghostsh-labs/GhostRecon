@@ -69,6 +69,7 @@
         <label class="seed-input">Root asset<input name="seed" required maxlength="253" placeholder="example.org"></label>
         <label>Asset type<select name="kind"><option value="domain">Domain</option><option value="ip">IP address</option><option value="github_org">GitHub org</option></select></label>
         <label>Mode<select name="mode"><option value="passive">Passive</option><option value="active">Active (in-scope only)</option></select></label>
+        <label>Engine<select name="engine"><option value="claude">Claude CLI</option><option value="codex">Codex CLI</option><option value="gemini-api">Gemini API</option><option value="anthropic-api">Anthropic API</option><option value="openai-api">OpenAI API</option><option value="ollama">Local Ollama</option></select></label>
         <label>Rounds<input name="rounds" type="number" min="1" max="40" value="10"></label>
         <label class="consent"><input type="checkbox" name="analyze" checked> Analyst pass</label>
         <label id="sweep-consent" hidden class="consent"><input type="checkbox" name="consent"> I authorize active requests to targets in this case's scope.</label>
@@ -88,6 +89,23 @@
         <p id="scope-warning" class="scope-warning" hidden>Active mode needs authorized targets. Nothing is in this case's scope yet, so the sweep would run passive tools only.</p>
       </div>
       <ol id="activity" class="activity" aria-label="Sweep activity"></ol>
+    </section>
+    <section class="panel sweep-panel" aria-labelledby="watch-heading">
+      <header class="sweep-top">
+        <h3 id="watch-heading">Continuous leak watch</h3>
+        <p id="watch-status" role="status" aria-live="polite">Checking watch status...</p>
+      </header>
+      <form id="watch">
+        <label class="seed-input">Domain<input name="domain" maxlength="253" placeholder="example.org"></label>
+        <label class="seed-input">GitHub org<input name="org" maxlength="100" placeholder="acme-corp"></label>
+        <label>Mode<select name="mode"><option value="passive">Passive</option><option value="active">Active (in-scope)</option></select></label>
+        <label>Interval (s)<input name="interval" type="number" min="15" max="3600" value="60"></label>
+        <label class="seed-input">Webhook URL<input name="webhook_url" maxlength="500" placeholder="https://hooks.slack.com/... (optional)"></label>
+        <label class="consent"><input type="checkbox" name="auto_sweep" checked> Auto-sweep new subdomains</label>
+        <button class="primary" type="submit">Start watch</button>
+        <button id="watch-stop" type="button" disabled>Stop watch</button>
+      </form>
+      <ol id="watch-alerts" class="activity" aria-label="Watch alerts"></ol>
     </section>
     <div class="columns" id="canvas-workspace">
       <section class="panel graph-panel" aria-labelledby="graph-heading">

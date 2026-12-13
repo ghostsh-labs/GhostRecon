@@ -25,15 +25,28 @@ DEBUG_PAGES = (
                                     re.S)),
     ("python_traceback", "low", re.compile(r"Traceback \(most recent call last\):")),
     ("java_stack_trace", "low", re.compile(r"(?m)^\s*at [A-Za-z_$][\w$]*(?:\.[\w$<>]+)+\([\w$]+\.java:\d+\)")),
+    ("nextjs_dev_error", "medium", re.compile(r"__NEXT_DATA__[^\n]{0,2000}\"err\"\s*:\s*\{\"name\"")),
     ("spring_whitelabel", "info", re.compile(r"Whitelabel Error Page")),
 )
 # A bare traceback also appears in articles and documentation pages; it only counts on an error response.
 ERROR_ONLY = {"python_traceback", "java_stack_trace"}
 LISTING = re.compile(r"<title>\s*Index of /", re.I)
+BUCKET_LISTING = re.compile(r"<ListBucketResult\b|<EnumerationResults\b[^>]{0,240}ServiceEndpoint=", re.I)
+# Exposed AI/ML workbenches served directly without an auth gate.
+AI_WORKBENCHES = (
+    ("mlflow_ui", "medium", re.compile(r"<title>\s*MLflow\s*</title>", re.I)),
+    ("ray_dashboard", "high", re.compile(r"<title>\s*Ray Dashboard\s*</title>", re.I)),
+    ("jupyter_server", "medium", re.compile(r"jupyter-config-data|Jupyter Notebook|JupyterLab", re.I)),
+    ("langflow_ui", "medium", re.compile(r"<title>\s*Langflow\s*</title>", re.I)),
+    ("comfyui", "medium", re.compile(r"<title>\s*ComfyUI\s*</title>", re.I)),
+    ("gradio_app", "low", re.compile(r"window\.gradio_config\s*=|<gradio-app\b", re.I)),
+)
 SECURITY_HEADERS = (("hsts", "strict-transport-security"), ("csp", "content-security-policy"),
                     ("x_content_type_options", "x-content-type-options"))
-RANK = {"info": 0, "low": 1, "medium": 2, "high": 3}
-SEVERITY = {label: severity for label, severity, _ in DEBUG_PAGES} | {"directory_listing": "low"}
+RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+SEVERITY = ({label: severity for label, severity, _ in DEBUG_PAGES}
+            | {label: severity for label, severity, _ in AI_WORKBENCHES}
+            | {"directory_listing": "low", "open_bucket_listing": "high"})
 SCAN = 200_000
 
 
@@ -62,6 +75,12 @@ def inspect(status, headers, body):
         facts["debug_page"] = found
     if 200 <= status < 300 and LISTING.search(text[:SCAN]):
         facts["directory_listing"] = True
+    if 200 <= status < 300 and BUCKET_LISTING.search(text[:SCAN]):
+        facts["open_bucket_listing"] = True
+    if 200 <= status < 300:
+        ai_found = [label for label, _, pattern in AI_WORKBENCHES if pattern.search(text[:SCAN])]
+        if ai_found:
+            facts["ai_workbench"] = ai_found
     if 200 <= status < 300:
         missing = [label for label, header in SECURITY_HEADERS if header not in names]
         csp = names.get("content-security-policy", "").lower()
@@ -85,12 +104,17 @@ def inspect(status, headers, body):
 
 
 def reportable(posture):
-    """(severity, note) when a response shows a debug page or a directory listing; None otherwise."""
+    """(severity, note) when a response shows a debug page, open bucket, AI workbench or directory listing."""
     if not isinstance(posture, dict):
         return None
     labels = [label for label in posture.get("debug_page", []) if RANK.get(SEVERITY.get(label), 0) >= RANK["low"]]
+    if posture.get("open_bucket_listing"):
+        labels.append("open_bucket_listing")
     if posture.get("directory_listing"):
         labels.append("directory_listing")
+    for label in posture.get("ai_workbench", []):
+        if RANK.get(SEVERITY.get(label), 0) >= RANK["medium"]:
+            labels.append(label)
     if not labels:
         return None
     severity = max((SEVERITY[label] for label in labels), key=RANK.get)

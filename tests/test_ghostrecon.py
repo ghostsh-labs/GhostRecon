@@ -134,9 +134,13 @@ def test_http_evidence_drops_raw_cookie_and_password():
     facts, sha256, rows, _ = observation("example.test", (200, [
         ("Set-Cookie", "sid=synthetic-cookie-value; Secure")], raw), {"record": "example-password-value"})
     assert sha256 and len(rows) == 2
-    serialized = json.dumps([facts, rows])
+    # The masked projection (what record() stores and every export reads) carries no raw value; the raw value
+    # survives only on the transient _reveal key, which record() strips into the local vault.
+    masked = [{key: value for key, value in row.items() if key != "_reveal"} for row in rows]
+    serialized = json.dumps([facts, masked])
     assert "example-password-value" not in serialized
     assert "synthetic-cookie-value" not in serialized
+    assert any(row["_reveal"]["value"] == "example-password-value" for row in rows)
 
 
 def test_masked_pipeline_and_triage(case, monkeypatch, capsys):

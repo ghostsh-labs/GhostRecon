@@ -56,6 +56,20 @@ const REACH = ["leaked_credential", "dangling_dns", "exposed_storage", "exposed_
 const reachRank = finding => (REACH.indexOf(finding.category) + 1 || REACH.length + 1) - 1;
 const preCount = finding => Array.isArray(finding.review?.preconditions) ? finding.review.preconditions.length : 0;
 
+// A credential match inside a known third-party library or a minified bundle is almost always a library string,
+// not the client's secret — the single biggest false-positive filter when triaging a leaked_credential.
+const LIBRARY = /\b(?:jquery|jquery-ui|bootstrap|angular|react|vue|lodash|moment|plyr|swiper|slick|owl\.carousel|modernizr|popper|hls|video\.?js|wp-emoji|wp-embed|gtm|gtag|polyfill|clipboard|select2|datatables)[.\-]/i;
+const MINIFIED = /\.min\.js(\?|$)|-[0-9a-f]{8,}\.(?:js|css)(\?|$)/i;
+function sourceNote(path) {
+  if (!path) return "";
+  const plugin = /\/wp-content\/plugins\//.test(path);
+  if (LIBRARY.test(path)) return plugin ? "a third-party library inside a WordPress plugin — likely noise, not a client secret"
+    : "a third-party library file — likely noise, not a client secret";
+  if (plugin) return "a WordPress plugin file";
+  if (MINIFIED.test(path)) return "a minified bundle — check the surrounding context before acting";
+  return "";
+}
+
 // A finding as a reader wants it: what it is, where, and the one line of evidence behind it.
 function describe(finding, artifact, seed) {
   const facts = factsOf(artifact);
@@ -139,12 +153,24 @@ function collect(state) {
   const assets = assetSummaries(state);
   const assetOf = new Map();
   for (const asset of assets) for (const item of asset.findings) assetOf.set(item.id, asset);
+  // Where each piece of evidence was seen, keyed by its content hash, so a credential can show the exact file it
+  // was found in (the credential artifact itself often only records the host).
+  const observed = new Map();
+  for (const art of Object.values(planner.artifacts)) {
+    const f = factsOf(art);
+    const where = f.script_path || f.url || f.path;
+    if (art.sha256_of_evidence && typeof where === "string" && where && !observed.has(art.sha256_of_evidence)) {
+      observed.set(art.sha256_of_evidence, {path: where, host: f.host, address: f.address});
+    }
+  }
   const entries = Object.entries(state.findings).map(([id, finding]) => {
     const artifact = planner.artifacts[finding.artifact];
     const seed = planner.seeds[planner.pivots[artifact?.pivot]?.seed];
     const level = findingTier(finding, artifact) || "closed";
+    const source = observed.get(artifact?.sha256_of_evidence);
     return {id, finding, artifact, level, asset: assetOf.get(id)?.name || seed?.value || "unknown asset",
-      fresh: Boolean(finding.is_new), ...describe(finding, artifact, seed)};
+      fresh: Boolean(finding.is_new), source, sourceNote: sourceNote(source?.path),
+      ...describe(finding, artifact, seed)};
   });
   const order = SECTIONS.map(([level]) => level);
   entries.sort((left, right) => order.indexOf(left.level) - order.indexOf(right.level) ||
@@ -198,6 +224,55 @@ function triage(id, finding, artifact, post, refresh, report) {
   return box;
 }
 
+// Reveal the real credential from the local vault, on a deliberate click, with a copy button for the report.
+function reveal(hash, post, report) {
+  const box = node("details");
+  box.className = "finding-reveal";
+  box.append(node("summary", "Reveal credential value"));
+  const body = node("div");
+  body.className = "reveal-body";
+  const button = node("button", "Reveal value");
+  button.type = "button";
+  body.append(button);
+  box.append(body);
+  button.onclick = async () => {
+    button.disabled = true;
+    try {
+      const data = await post("reveal", {hash});
+      body.replaceChildren();
+      const field = node("textarea");
+      field.readOnly = true;
+      field.rows = 2;
+      field.className = "reveal-value";
+      field.value = data.value || "";
+      const copy = node("button", "Copy");
+      copy.type = "button";
+      copy.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(data.value || "");
+          report("Credential copied to clipboard.");
+        } catch {
+          field.focus();
+          field.select();
+          report("Copy blocked by the browser — the value is selected, press Ctrl+C.", true);
+        }
+      };
+      body.append(field, copy);
+      if (data.context) {
+        const context = node("p", "In context: " + data.context);
+        context.className = "reveal-context";
+        body.append(context);
+      }
+      field.focus();
+      field.select();
+    } catch (error) {
+      report(error.message, true);
+      button.disabled = false;
+    }
+  };
+  return box;
+}
+
 function row(entry, show, post, refresh, report) {
   const {id, finding, artifact, level} = entry;
   const article = node("article");
@@ -228,6 +303,19 @@ function row(entry, show, post, refresh, report) {
     review.className = "finding-review";
     article.append(review);
   }
+  if (entry.source?.path) {
+    const where = ["Found in " + entry.source.path, entry.source.host && "on " + entry.source.host,
+      entry.source.address && "(" + entry.source.address + ")"].filter(Boolean).join(" ");
+    const location = node("p", where);
+    location.className = "finding-source";
+    article.append(location);
+  }
+  if (entry.sourceNote) {
+    const flag = node("p", entry.sourceNote);
+    flag.className = "finding-flag";
+    flag.dataset.noise = String(/likely noise/.test(entry.sourceNote));
+    article.append(flag);
+  }
   if (entry.doubtful) {
     const warning = node("p", "Confirmed on a non-2xx response, so nothing was actually served: likely a false " +
       "positive. Review it and triage it as false positive if so.");
@@ -240,6 +328,10 @@ function row(entry, show, post, refresh, report) {
   locate.type = "button";
   locate.onclick = () => show(id);
   actions.append(locate, triage(id, finding, artifact, post, refresh, report));
+  // A retained credential can be revealed from the local vault; other categories have nothing to reveal.
+  if (finding.category === "leaked_credential" && typeof artifact?.secret_value_hash === "string") {
+    actions.append(reveal(artifact.secret_value_hash, post, report));
+  }
   article.append(actions);
   return article;
 }

@@ -92,7 +92,67 @@ def label(value):
                    for char in " ".join(scrub(str(value)).split()))[:160]
 
 
+MAX_DETAILED_NODES = 60
+MAX_SUMMARY_ASSETS = 30
+MAX_SUMMARY_FINDINGS = 40
+
+
+def _summarized_graph(planner, findings):
+    """Host-centric asset and risk summary for large cases so Mermaid renderers stay fast and legible."""
+    artifacts = planner["artifacts"]
+    ordered = priority.ordered(findings, artifacts)
+    lines = ["\x60\x60\x60mermaid", "graph TD"]
+    asset_nodes = {}
+    finding_nodes = {}
+
+    def asset_node(name):
+        if name not in asset_nodes:
+            uid = f"a{len(asset_nodes) + 1}"
+            asset_nodes[name] = uid
+            lines.append(f'    {uid}["{label(name)}"]')
+        return asset_nodes[name]
+
+    shown_findings = ordered[:MAX_SUMMARY_FINDINGS]
+    for entry in shown_findings:
+        asset = asset_label(planner, entry["artifact"])
+        if len(asset_nodes) >= MAX_SUMMARY_ASSETS and asset not in asset_nodes:
+            continue
+        anode = asset_node(asset)
+        fnode = f"f{len(finding_nodes) + 1}"
+        finding_nodes[entry["id"]] = fnode
+        title = f"{entry['tier'].upper()} {what(entry['finding'], entry['artifact'])} ({entry['finding']['status']})"
+        lines.append(f'    {fnode}["{label(title)}"]')
+        lines.append(f"    {anode} --> {fnode}")
+
+    if len(asset_nodes) < MAX_SUMMARY_ASSETS:
+        counts = {}
+        for art in artifacts.values():
+            if art.get("confidence") == "confirmed":
+                name = asset_label(planner, art)
+                counts[name] = counts.get(name, 0) + 1
+        for name, count in sorted(counts.items(), key=lambda pair: (-pair[1], pair[0])):
+            if len(asset_nodes) >= MAX_SUMMARY_ASSETS:
+                break
+            if name not in asset_nodes:
+                uid = f"a{len(asset_nodes) + 1}"
+                asset_nodes[name] = uid
+                lines.append(f'    {uid}["{label(f"{name} ({count} obs)")}"]')
+
+    omitted_artifacts = max(0, len(artifacts) - len(asset_nodes))
+    omitted_findings = max(0, len(ordered) - len(finding_nodes))
+    if omitted_artifacts or omitted_findings:
+        note = f"Summarized view: +{omitted_artifacts} artifact(s), +{omitted_findings} finding(s) omitted"
+        lines.append(f'    summary["{label(note)}"]')
+    if not asset_nodes:
+        lines.append('    empty["No observations recorded"]')
+    lines.append("\x60\x60\x60")
+    return lines
+
+
 def graph(planner, findings):
+    total = len(planner["seeds"]) + len(planner["pivots"]) + len(planner["artifacts"]) + len(findings)
+    if total > MAX_DETAILED_NODES:
+        return _summarized_graph(planner, findings)
     nodes = {}
     lines = ["\x60\x60\x60mermaid", "graph TD"]
     for collection in ("seeds", "pivots", "artifacts", "findings"):

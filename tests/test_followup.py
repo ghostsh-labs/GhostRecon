@@ -154,7 +154,7 @@ def test_exposures_finds_real_files_suppresses_soft_404_and_never_stores_secret_
     assert run(case, "exposures", "--target", "www.example.test", "--mode", "active") == 0
     result = output(capsys)
     paths = [request[3] for request in web.requests]
-    assert paths[0].startswith("/ghostrecon-") and len(paths) == 16
+    assert paths[0].startswith("/ghostrecon-") and len(paths) == 1 + len(ghostrecon.followup.EXPOSURE_PATHS)
     assert set(result["exposed"]) == {"/.git/HEAD", "/.env", "/swagger.json", "/.well-known/jwks.json"}
     assert {row["path"] for row in result["responses"]} == set(result["exposed"])  # catch-all pages dropped
     db = Investigation(case)
@@ -453,3 +453,20 @@ def test_analyst_confirmation_requires_a_verbatim_excerpt_from_stored_evidence(c
                for artifact in db.planner["artifacts"].values())
     rows = SweepStore(case).activity_since(0, 500)
     assert any(row["summary"].startswith("Downgraded a 'confirmed' exposure") for row in rows)
+
+
+def test_exposures_detects_shadow_ai_endpoints_and_checks_heapdump_with_head_only(case, monkeypatch, capsys):
+    web = Web({"ai.example.test": ["93.184.215.14"]}, pages={
+        "/api/tags": (200, [("Content-Type", "application/json")], b'{"models":[{"name":"llama3:70b"}]}'),
+        "/v1/models": (200, [("Content-Type", "application/json")], b'{"object":"list","data":[{"id":"qwen","object":"model"}]}'),
+        "/.env.production": (200, [("Content-Type", "text/plain")], b"OPENAI_API_KEY=sk-proj-secretValue123456789012345\n"),
+        "/actuator/heapdump": (200, [("Content-Type", "application/octet-stream"), ("Content-Length", "10485760")], b""),
+    })
+    monkeypatch.setattr(Network, "request", web)
+    assert run(case, "exposures", "--target", "ai.example.test", "--mode", "active") == 0
+    result = output(capsys)
+    assert {"/api/tags", "/v1/models", "/.env.production", "/actuator/heapdump"} <= set(result["exposed"])
+    heap_calls = [req for req in web.requests if req[3] == "/actuator/heapdump"]
+    assert len(heap_calls) == 1 and heap_calls[0][2] == "HEAD"
+    stored = (case / "planner.json").read_text()
+    assert "secretValue123456789012345" not in stored

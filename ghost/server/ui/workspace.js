@@ -3,6 +3,7 @@ import {bindRun} from "./run-control.js";
 import {node, renderGraph} from "./lineage-graph.js";
 import {renderFindings} from "./task-console.js";
 import {bindSweep} from "./sweep-control.js";
+import {bindWatch} from "./watch-control.js";
 
 const status = document.querySelector("#status");
 const selector = document.querySelector("#case-select");
@@ -37,6 +38,7 @@ function selectCase(slug) {
   selected = slug;
   watchRuns(slug);
   watchSweep(slug);
+  watchContinuous(slug);
   const url = new URL(window.location);
   url.searchParams.set("case", slug);
   window.history.replaceState(null, "", url);
@@ -75,6 +77,7 @@ async function refresh() {
   selected = slug;
   watchRuns(slug);
   watchSweep(slug);
+  watchContinuous(slug);
   const url = new URL(window.location);
   url.searchParams.set("case", slug);
   window.history.replaceState(null, "", url);
@@ -157,5 +160,9 @@ const watchSweep = bindSweep({
   inspector: document.querySelector("#inspector"), askForm: document.querySelector("#ask"),
   askScope: document.querySelector("#ask-scope"), answer: document.querySelector("#ask-answer"), api,
   select: id => currentGraph?.select(id, true), changed: reload
+});
+const watchContinuous = bindWatch({
+  form: document.querySelector("#watch"), status: document.querySelector("#watch-status"),
+  feed: document.querySelector("#watch-alerts"), api, changed: reload
 });
 reload();

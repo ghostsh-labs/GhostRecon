@@ -33,7 +33,8 @@ MAX_BYTES = 1024 * 1024
 TIMEOUT = 8
 # Measured: the Wayback CDX index takes 10-50 s before its first byte (51 s on 2026-12-06 for a
 # 754-capture domain), and crt.sh slows down sharply for large domains. Target hosts keep the short default.
-SLOW_PROVIDERS = {ct_passive.HOST: 30, "web.archive.org": 60, "otx.alienvault.com": 20, "services.nvd.nist.gov": 30}
+SLOW_PROVIDERS = {ct_passive.HOST: 30, "web.archive.org": 60, "otx.alienvault.com": 20, "services.nvd.nist.gov": 30,
+                  "urlscan.io": 20, "huggingface.co": 20}
 RETRY_STATUS = {429, 500, 502, 503, 504}
 RETRY_DELAYS = (2, 5)
 RETRY_AFTER_CAP = 15
@@ -169,6 +170,12 @@ class Network:
         self.completed = {}  # host -> issuer URLs that completed its chain
         self.issuers = {}  # issuer URL -> DER, or None when it could not be used
 
+    def _throttle(self, host=None):
+        try:
+            self.mark_request(host)
+        except TypeError:
+            self.mark_request()
+
     def connection(self, host, address):
         """A connected, verified TLS connection to the pinned address. When the server leaves its intermediate out
         of the handshake, the missing issuer is fetched once per host from the URL its certificate names, and the
@@ -195,7 +202,7 @@ class Network:
                 extra.append(der)
                 used.append(url)
                 try:
-                    self.mark_request()
+                    self._throttle(host)
                     connection = self.handshake(host, address, extra)
                 except ssl.SSLCertVerificationError as again:
                     if again.verify_code not in MISSING_ISSUER:
@@ -222,7 +229,7 @@ class Network:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
-        self.mark_request()
+        self._throttle(host)
         with socket.create_connection((str(address), 443), timeout=request_timeout(host)) as raw:
             with context.wrap_socket(raw, server_hostname=host) as sock:
                 return sock.getpeercert(binary_form=True) or b""
@@ -244,7 +251,7 @@ class Network:
         scheme, host, path = location
         try:
             address = self.provider_address(host, subject)
-            self.mark_request()
+            self._throttle(host)
             pinned = PinnedHTTP(host, address) if scheme == "http" else PinnedHTTPS(host, address)
             with pinned as connection:
                 connection.request("GET", path, headers={"User-Agent": "GhostRecon/1", "Accept-Encoding": "identity"})
@@ -273,7 +280,14 @@ class Network:
                 "api.github.com": "github.com", "internetdb.shodan.io": "shodan.io",
                 "login.microsoftonline.com": "microsoftonline.com",
                 "otx.alienvault.com": "alienvault.com", "search.censys.io": "censys.io",
-                "api.certspotter.com": "certspotter.com", "services.nvd.nist.gov": "nist.gov"}.get(host, host)
+                "api.certspotter.com": "certspotter.com", "services.nvd.nist.gov": "nist.gov",
+                "urlscan.io": "urlscan.io", "huggingface.co": "huggingface.co",
+                "registry.npmjs.org": "npmjs.org", "pypi.org": "pypi.org",
+                "storage.googleapis.com": "googleapis.com"}.get(host, host)
+        if host.endswith(".s3.amazonaws.com"):
+            zone = "amazonaws.com"
+        elif host.endswith(".firebaseio.com"):
+            zone = "firebaseio.com"
         if (subject == zone or subject.endswith("." + zone) or self.scope.includes(host)
                 or self.scope.excluded(host)):
             raise ValueError("OSINT provider overlaps investigation scope")
@@ -285,10 +299,15 @@ class Network:
                 return address
         raise ValueError("No independent public OSINT provider address")
 
-    def request(self, host, address, method, path, *, provider_credential=None):
+    def request(self, host, address, method, path, *, provider_credential=None, etag=None):
         if method not in {"GET", "HEAD"}:
             raise ValueError("Only GET and HEAD are permitted")
         headers = {"User-Agent": "GhostRecon/1", "Accept-Encoding": "identity"}
+        if etag is not None:
+            if self.mode != "passive" or method != "GET" or host != "api.github.com" or not re.fullmatch(
+                    r'(?:W/)?"[A-Za-z0-9._-]{1,120}"', etag):
+                raise ValueError("Conditional ETag headers are restricted to passive GitHub polling")
+            headers["If-None-Match"] = etag
         if provider_credential is not None:
             if self.mode != "passive" or method != "GET":
                 raise ValueError("Credentials are restricted to passive provider GETs")
@@ -302,9 +321,20 @@ class Network:
             elif (host == "services.nvd.nist.gov" and path.startswith("/rest/json/cves/2.0?")
                   and re.fullmatch(r"[A-Za-z0-9-]{16,64}", provider_credential)):
                 headers["apiKey"] = provider_credential
+            elif (host == "api.github.com"
+                  and (path.startswith(("/orgs/", "/users/", "/repos/", "/search/")))
+                  and re.fullmatch(r"(?:Bearer|token) [A-Za-z0-9_.-]{16,200}", provider_credential)):
+                headers["Authorization"] = provider_credential
+                headers["Accept"] = "application/vnd.github+json"
+            elif (host == "api.certspotter.com" and path.startswith("/v1/issuances?")
+                  and re.fullmatch(r"Bearer [A-Za-z0-9_.-]{16,200}", provider_credential)):
+                headers["Authorization"] = provider_credential
+            elif (host == "urlscan.io" and path.startswith("/api/v1/search/?")
+                  and re.fullmatch(r"[A-Za-z0-9_-]{16,120}", provider_credential)):
+                headers["API-Key"] = provider_credential
             else:
                 raise ValueError("Credentials are restricted to fixed provider endpoints")
-        self.mark_request()
+        self._throttle(host)
         with self.connection(host, address) as connection:
             # The reading budget starts once the connection is verified, so completing a chain never eats into it.
             deadline = time.monotonic() + request_timeout(host)

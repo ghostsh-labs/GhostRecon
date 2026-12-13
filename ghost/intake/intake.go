@@ -26,11 +26,64 @@ func (r Run) Args() ([]string, error) {
 	}
 	switch mode {
 	case "passive":
+		switch r.Source {
+		case "urlscan":
+			if r.Kind != "domain" {
+				return nil, ErrInvalid
+			}
+			return []string{"urlscan", "--target=" + r.Seed}, nil
+		case "dns-records":
+			if r.Kind != "domain" {
+				return nil, ErrInvalid
+			}
+			return []string{"dns-records", "--target=" + r.Seed}, nil
+		case "takeover":
+			if r.Kind != "domain" {
+				return nil, ErrInvalid
+			}
+			return []string{"takeover", "--target=" + r.Seed}, nil
+		case "cloud-recon":
+			if r.Kind != "domain" {
+				return nil, ErrInvalid
+			}
+			return []string{"cloud-recon", "--target=" + r.Seed}, nil
+		case "github-events":
+			if r.Kind != "organization" {
+				return nil, ErrInvalid
+			}
+			return []string{"github-events", "--org=" + r.Seed}, nil
+		case "github-search":
+			if r.Kind != "domain" {
+				return nil, ErrInvalid
+			}
+			return []string{"github-search", "--domain=" + r.Seed}, nil
+		case "huggingface":
+			if r.Kind != "organization" {
+				return nil, ErrInvalid
+			}
+			return []string{"huggingface", "--org=" + r.Seed}, nil
+		case "packages":
+			if r.Kind != "domain" {
+				return nil, ErrInvalid
+			}
+			return []string{"packages", "--root=" + r.Seed}, nil
+		case "vulns":
+			if r.Kind != "domain" {
+				return nil, ErrInvalid
+			}
+			return []string{"vulns", "--root=" + r.Seed}, nil
+		}
 		compatible := map[string]string{"ct": "domain", "archive": "domain", "bgp": "asn", "routing": "ip", "github-org": "organization", "dns": "domain"}
 		if compatible[r.Source] == "" || compatible[r.Source] != r.Kind {
 			return nil, ErrInvalid
 		}
 	case "active":
+		if r.Source == "probe" || r.Source == "exposures" {
+			if r.Kind != "domain" && r.Kind != "ip" {
+				return nil, ErrInvalid
+			}
+			return []string{r.Source, "--mode=active", "--target=" + r.Seed}, nil
+		}
 		if !slices.Contains([]string{"tls", "headers", "robots", "sitemap", "security", "well-known"}, r.Source) ||
 			(r.Kind != "domain" && r.Kind != "ip") {
 			return nil, ErrInvalid

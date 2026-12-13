@@ -277,3 +277,72 @@ def test_nmap_keeps_only_a_known_product_and_a_parsed_version():
         {"protocol": "tcp", "port": 22, "service": "ssh", "product": "openssh", "version": "8.2",
          "distribution_package": True},
         {"protocol": "tcp", "port": 8080, "service": "http"}]
+
+
+def test_posture_flags_open_cloud_bucket_xml_and_shadow_ai_workbenches():
+    s3_xml = b'<?xml version="1.0"?><ListBucketResult><Name>acme-backups</Name></ListBucketResult>'
+    inspected = web_posture.inspect(200, [("Content-Type", "application/xml")], s3_xml)
+    assert inspected["open_bucket_listing"] is True
+    assert web_posture.reportable(inspected)[0] == "high"
+
+    ray_html = b"<html><head><title>Ray Dashboard</title></head><body>cluster</body></html>"
+    ray_posture = web_posture.inspect(200, [("Content-Type", "text/html")], ray_html)
+    assert ray_posture["ai_workbench"] == ["ray_dashboard"]
+    assert web_posture.reportable(ray_posture)[0] == "high"
+
+
+def test_probe_discovers_modulepreload_hydration_chunks_cross_origin_bundles_and_scoped_packages(case, monkeypatch):
+    monkeypatch.setattr(active_probe, "tls_observation", lambda network, host, address: (
+        {"host": host}, "0" * 64, [], host))
+    openai_key = "sk-proj-" + "K1l2M3n4O5p6Q7r8S9t0U1v2W3x4Y5z6"
+    smap = json.dumps({
+        "version": 3, "mappings": "AAAA",
+        "sources": [
+            "webpack:///./node_modules/@react/index.js",
+            "webpack:///./node_modules/@acme-internal/auth-client/src/index.ts",
+            "webpack:///./src/app.tsx",
+        ],
+        "sourcesContent": ["export const ok = true;"],
+    }).encode()
+    html = (
+        b'<html><head><title>AI Portal</title>'
+        b'<link rel="modulepreload" href="/assets/app.99aa.mjs">'
+        b'<script src="https://cdn.example.test/static/shared.js"></script>'
+        b'</head><body>'
+        b'<a href="https://huggingface.co/acme-ai">Models</a>'
+        b'<script>self.__next_f=[1,"/_next/static/chunks/page-chat.12ab.js"];fetch("/api/v1/chat/completions");</script>'
+        b'</body></html>'
+    )
+    pages = {
+        ("www.example.test", "/"): (200, [("Content-Type", "text/html")], html),
+        ("www.example.test", "/assets/app.99aa.mjs"): (
+            200, [("Content-Type", "application/javascript")], b"console.log(1)\n//# sourceMappingURL=app.99aa.mjs.map\n"),
+        ("www.example.test", "/assets/app.99aa.mjs.map"): (200, [("Content-Type", "application/json")], smap),
+        ("www.example.test", "/_next/static/chunks/page-chat.12ab.js"): (
+            200, [("Content-Type", "application/javascript")], f'const k="{openai_key}";'.encode()),
+        ("cdn.example.test", "/static/shared.js"): (
+            200, [("Content-Type", "application/javascript")], b'fetch("/api/v2/models");'),
+    }
+
+    def fake_request(self, host, address, method, path, **kwargs):
+        if host == "dns.google":
+            name = parse_qs(urlsplit(path).query)["name"][0].rstrip(".")
+            kind = parse_qs(urlsplit(path).query)["type"][0]
+            rows = [{"name": name + ".", "type": 1, "data": "93.184.215.14"}] if kind == "A" else []
+            return 200, [], json.dumps({"Status": 0, "Answer": rows}).encode()
+        return pages.get((host, path), (404, [("Content-Type", "text/html")], b"not found"))
+
+    monkeypatch.setattr(Network, "request", fake_request)
+    assert run(case, "probe", "--target", "www.example.test", "--mode", "active") == 0
+    db = Investigation(case)
+    artifacts = list(db.planner["artifacts"].values())
+    root = next(a["facts"] for a in artifacts if a.get("facts", {}).get("metadata_path") == "/")
+    assert root["huggingface_orgs"] == ["acme-ai"]
+    assert "https://www.example.test/api/v1/chat/completions" in root["url_references"]
+    map_facts = next(a["facts"] for a in artifacts if "source_map_path" in a.get("facts", {}))
+    assert map_facts["scoped_packages"] == ["@acme-internal/auth-client"]
+    cross_facts = next(a["facts"] for a in artifacts if a.get("facts", {}).get("host") == "cdn.example.test")
+    assert cross_facts["referenced_from"] == "www.example.test"
+    assert "https://www.example.test/api/v2/models" in cross_facts["url_references"]
+    leaked = [a for a in artifacts if a.get("secret_type") == "ai_api_key"]
+    assert len(leaked) == 1 and openai_key not in (case / "planner.json").read_text()

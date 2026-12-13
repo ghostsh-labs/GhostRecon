@@ -1,9 +1,18 @@
 
 const sources = {
   passive: {ct: ["Certificate transparency", "domain"], archive: ["Archive index", "domain"],
+    urlscan: ["URLScan.io search", "domain"], "dns-records": ["DNS posture (MX/SPF/DMARC)", "domain"],
+    takeover: ["Subdomain takeover (DNS)", "domain"], "cloud-recon": ["Cloud storage & Firebase", "domain"],
+    "github-events": ["GitHub events & force-pushes", "organization"],
+    "github-search": ["GitHub off-org leak search", "domain"],
+    huggingface: ["HuggingFace Hub leaks", "organization"],
+    packages: ["npm packages & dep confusion", "domain"],
+    vulns: ["CVE / CISA KEV lookup", "domain"],
     bgp: ["Announced prefixes", "asn"], routing: ["IP routing registry", "ip"],
     "github-org": ["GitHub organization", "organization"], dns: ["DNS records", "domain"]},
-  active: {tls: ["TLS certificate", "domain", "ip"],
+  active: {probe: ["Full HTTPS & JS bundle probe", "domain", "ip"],
+    exposures: ["Exposed files & Shadow AI", "domain", "ip"],
+    tls: ["TLS certificate", "domain", "ip"],
     headers: ["HTTPS headers", "domain", "ip"], robots: ["robots.txt", "domain", "ip"],
     sitemap: ["sitemap.xml", "domain", "ip"], security: ["security.txt", "domain", "ip"],
     "well-known": [".well-known/security.txt", "domain", "ip"]}

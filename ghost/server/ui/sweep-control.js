@@ -13,7 +13,7 @@ function pretty(text) {
 
 // Recon sweep controls, live activity feed (SSE), transcripts and read-only Ask.
 export function bindSweep({form, status, feed, transcripts, inspector, askForm, askScope, answer, api, select, changed}) {
-  const {seed, kind, mode, rounds, analyze, consent} = form.elements;
+  const {seed, kind, mode, engine, rounds, analyze, consent} = form.elements;
   const start = form.querySelector("[type=submit]");
   const until = form.querySelector("#sweep-until");
   const stop = form.querySelector("#sweep-stop");
@@ -177,6 +177,7 @@ export function bindSweep({form, status, feed, transcripts, inspector, askForm, 
     status.textContent = "Starting...";
     try {
       await api(route("sweep"), {seed: seed.value.trim(), kind: kind.value, mode: mode.value,
+        ...(engine?.value && engine.value !== "claude" ? {engine: engine.value} : {}),
         rounds: Number(rounds.value) || 10, tool_calls: 0, analyze: analyze.checked, until_stop: untilStop});
     } catch (error) {
       status.dataset.state = "failed";
@@ -250,7 +251,9 @@ export function bindSweep({form, status, feed, transcripts, inspector, askForm, 
     answer.dataset.error = "false";
     answer.textContent = "Asking the engine about the recorded transcripts...";
     try {
-      const result = await api(route("ask"), {question: askForm.elements.question.value, invocation: askInvocation});
+      const selectedEngine = engine?.value && engine.value !== "claude" ? {engine: engine.value} : {};
+      const result = await api(route("ask"), {question: askForm.elements.question.value, invocation: askInvocation,
+        ...selectedEngine});
       answer.textContent = result.answer + (result.cited.length ? `\n\nCited: invocation ${result.cited.join(", ")}` : "");
       loadTranscripts();
     } catch (error) {

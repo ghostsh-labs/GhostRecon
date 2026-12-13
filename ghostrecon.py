@@ -17,9 +17,10 @@ import traceback
 from pathlib import Path
 
 from harness import (batch, brief, cases, checks, dns_records, followup, ioc_export, orgs, overlaps, pivots,
-                     planner_context, reasoning, run_delta, stix, sweep_engine, takeover, vulns)
-from harness.collectors import (active_probe, github_leaks, github_remote, infra_history, ioc_enrich, kali_runner,
-                                kali_wrappers, tenant_passive)
+                     planner_context, reasoning, run_delta, stix, sweep_engine, takeover, vault, vulns, watch)
+from harness.collectors import (active_probe, cloud_passive, ct_live, github_events, github_leaks, github_remote,
+                                github_search, huggingface_passive, infra_history, ioc_enrich, kali_runner,
+                                kali_wrappers, package_recon, tenant_passive, urlscan_passive)
 from harness.recon import ACTIVE, DNS_TYPES, MAX_BYTES, PASSIVE, Network, clean_facts
 from harness.scope import Rule, Scope, cidr, domain, endpoint, ip, seed
 from harness.secrets import credential_rows, digest, project_credentials, scrub
@@ -72,6 +73,12 @@ QUESTIONS = {
     "takeover": "Does this host's CNAME point to an unclaimed third-party service (subdomain takeover)?",
     "dns-records": "Which mail servers, SPF senders, DMARC policy and verified services does this domain publish?",
     "vulns": "Which recorded software versions have known-exploited or critical CVEs?",
+    "github-events": "What public pushes, force-pushed commits or newly public repositories appeared for this GitHub account?",
+    "urlscan": "What historical subdomains, addresses and archived endpoints appear in URLScan.io?",
+    "huggingface": "What public models, datasets, Spaces or sensitive files appear on HuggingFace for this author?",
+    "github-search": "Which external GitHub repositories or code fragments reference this domain?",
+    "packages": "Are custom scoped npm packages from source maps unclaimed, and which public packages belong to this domain?",
+    "cloud-recon": "Which public cloud storage buckets, Firebase databases, Entra federation hosts or certificate sibling domains belong to this target?",
 }
 
 
@@ -91,7 +98,7 @@ def register_parser():
             action = command.add_mutually_exclusive_group()
             action.add_argument("--source", choices=sorted(set(PASSIVE_KINDS) | ACTIVE))
             action.add_argument("--task")
-            command.add_argument("--engine", choices=("claude", "codex"))
+            command.add_argument("--engine", choices=reasoning.ENGINES)
             command.add_argument("--preset", choices=reasoning.PRESETS)
             command.add_argument("--dry-run", action="store_true")
             command.add_argument("--record", choices=DNS_TYPES)
@@ -180,6 +187,59 @@ def register_parser():
     org.add_argument("--org", required=True)
     org.add_argument("--root", help="domain to attribute repository findings to (default: first scope domain)")
     org.add_argument("--max-repos", type=int, default=5)
+    events_cmd = commands.add_parser(
+        "github-events", allow_abbrev=False,
+        help="scan recent public GitHub pushes, force-pushed commits and newly public repos for leaked secrets")
+    events_account = events_cmd.add_mutually_exclusive_group(required=True)
+    events_account.add_argument("--org")
+    events_account.add_argument("--user")
+    events_cmd.add_argument("--max-commits", type=int, default=8)
+    urlscan_cmd = commands.add_parser(
+        "urlscan", allow_abbrev=False,
+        help="search URLScan.io passively for subdomains, IPs, server banners and archived endpoints")
+    urlscan_cmd.add_argument("--target", required=True, help="root domain to search in URLScan.io")
+    urlscan_cmd.add_argument("--limit", type=int, default=100)
+    hf_cmd = commands.add_parser(
+        "huggingface", allow_abbrev=False,
+        help="inventory public HuggingFace models, datasets and Spaces for leaked files and credentials")
+    hf_cmd.add_argument("--org", required=True, help="HuggingFace organization or author handle")
+    hf_cmd.add_argument("--limit", type=int, default=20)
+    gh_search_cmd = commands.add_parser(
+        "github-search", allow_abbrev=False,
+        help="search public GitHub repositories and code fragments mentioning a root domain")
+    gh_search_cmd.add_argument("--domain", required=True, help="root domain to search across GitHub")
+    gh_search_cmd.add_argument("--limit", type=int, default=15)
+    pkg_cmd = commands.add_parser(
+        "packages", allow_abbrev=False,
+        help="check source-map @scope/pkg dependencies on npm for unclaimed takeover risk and inventory public packages")
+    pkg_cmd.add_argument("--root", required=True, help="root domain of the investigation")
+    pkg_cmd.add_argument("--org", help="optional package namespace or organization handle")
+    cloud_cmd = commands.add_parser(
+        "cloud-recon", allow_abbrev=False,
+        help="built-in passive S3, GCS, Azure Blob, Firebase RTDB, Entra federation and sibling-domain scanner")
+    cloud_cmd.add_argument("--target", required=True, help="root domain of the investigation")
+    cloud_cmd.add_argument("--keyword", help="optional brand stem override")
+    watch_cmd = commands.add_parser(
+        "watch", allow_abbrev=False,
+        help="continuous CT issuance, CertStream and GitHub event watcher with automated delta recon")
+    watch_cmd.add_argument("--domain", dest="domains", action="append", default=[],
+                           help="root domain to watch for newly issued certificates (repeatable)")
+    watch_cmd.add_argument("--org", dest="orgs", action="append", default=[],
+                           help="GitHub organization to watch for pushes, force-pushes and newly public repos (repeatable)")
+    watch_cmd.add_argument("--brand", dest="brands", action="append", default=[],
+                           help="brand keyword to flag lookalike certificates in --ct-stdin streams (repeatable)")
+    watch_cmd.add_argument("--reprobe", dest="reprobe_hosts", action="append", default=[],
+                           help="in-scope active host to re-probe for changed JS bundle hashes (repeatable)")
+    watch_cmd.add_argument("--mode", choices=("passive", "active"), default="passive")
+    watch_cmd.add_argument("--auto-sweep", action="store_true",
+                           help="automatically run dnsx/takeover (and probe/exposures in active mode) on new subdomains")
+    watch_cmd.add_argument("--ct-stdin", action="store_true",
+                           help="filter CertStream-compatible JSONL lines from stdin on cycle 1")
+    watch_cmd.add_argument("--interval", type=int, default=60, help="seconds between watch cycles")
+    watch_cmd.add_argument("--max-cycles", type=int, default=1, help="cycles to run (0 for continuous until --stop)")
+    watch_cmd.add_argument("--webhook-url", default="", help="optional https:// Slack/Discord/SIEM webhook for new alerts")
+    watch_cmd.add_argument("--stop", action="store_true", help="ask a running watch daemon in this case to stop")
+    watch_cmd.add_argument("--quiet", action="store_true", help="suppress live cycle summaries on stderr")
     auto = commands.add_parser("auto", allow_abbrev=False, help="run an autonomous recon sweep (planner -> workers)")
     auto.add_argument("--seed", help="root asset to map (a domain by default)")
     auto.add_argument("--kind", choices=("domain", "ip", "github_org"), default="domain")
@@ -189,18 +249,18 @@ def register_parser():
     auto.add_argument("--max-rounds", type=int, default=sweep_engine.DEFAULT_ROUNDS)
     auto.add_argument("--max-tool-calls", "--max-requests", dest="max_tool_calls", type=int,
                       default=sweep_engine.DEFAULT_TOOL_CALLS)
-    auto.add_argument("--engine", choices=("claude", "codex"), default="claude")
+    auto.add_argument("--engine", choices=reasoning.ENGINES, default="claude")
     auto.add_argument("--no-analyze", action="store_true", help="skip the analyst pass over new evidence")
     auto.add_argument("--stop", action="store_true", help="ask the running sweep in this case to stop")
     auto.add_argument("--quiet", action="store_true", help="do not print live progress to stderr")
     ask_parser = commands.add_parser("ask", allow_abbrev=False, help="ask about recorded sweep reasoning (read-only)")
     ask_parser.add_argument("--question", required=True)
     ask_parser.add_argument("--invocation", type=int, help="limit the context to one transcript")
-    ask_parser.add_argument("--engine", choices=("claude", "codex"), default="claude")
+    ask_parser.add_argument("--engine", choices=reasoning.ENGINES, default="claude")
     review_parser = commands.add_parser(
         "review", allow_abbrev=False,
         help="send exposures the analyst confirmed to the skeptical reviewer (unreviewed ones only)")
-    review_parser.add_argument("--engine", choices=("claude", "codex"), default="claude")
+    review_parser.add_argument("--engine", choices=reasoning.ENGINES, default="claude")
     scope_parser = commands.add_parser("scope", allow_abbrev=False, help="show or edit the active collection scope")
     scope_actions = scope_parser.add_subparsers(dest="scope_command", required=True)
     for name in ("show", "add", "remove"):
@@ -232,11 +292,15 @@ def register_parser():
     triage.add_argument("finding")
     triage.add_argument("status", choices=STATES)
     triage.add_argument("--escalate", action="store_true")
+    reveal = commands.add_parser("reveal", allow_abbrev=False,
+                                 help="print one retained credential value from the local case vault")
+    reveal.add_argument("--hash", required=True, dest="value_hash", help="the finding's secret_value_hash")
     for command in ("collect", "scan-repo", "scan-github", "probe", "run", "report", "export-iocs",
                     "ingest-secrets", "ingest-intel", "infer", "status", "workspace", "layout", "overlaps",
                     "finding", "triage", "plan", "hash-artifact", "import-stix", "diff", "auto", "ask", "review",
                     "dnsx-all", "httpx-all", "probe-all", "verify", "exposures", "origin", "github-pivot",
-                    "takeover", "dns-records", "vulns"):
+                    "takeover", "dns-records", "vulns", "reveal", "github-events", "watch",
+                    "urlscan", "huggingface", "github-search", "packages", "cloud-recon"):
         commands.choices[command].add_argument("--case", dest="case_slug", default=argparse.SUPPRESS)
     return parser
 
@@ -248,21 +312,42 @@ def read_stdin():
     return raw
 
 
-RATE_LOCK = threading.Lock()  # Sweep workers share one process; keep request starts 1 s apart.
+RATE_LOCK = threading.Lock()
+RATE_BUCKETS = {}  # (directory_str, host_bucket) -> next allowed monotonic timestamp
+FAST_PROVIDERS = {
+    "dns.google": 0.08,
+    "api.github.com": 0.25,
+    "api.certspotter.com": 0.25,
+    "urlscan.io": 0.25,
+    "huggingface.co": 0.25,
+    "registry.npmjs.org": 0.20,
+    "pypi.org": 0.20,
+    "internetdb.shodan.io": 0.25,
+    "stat.ripe.net": 0.25,
+    "login.microsoftonline.com": 0.25,
+}
 
 
 def rate_limit(directory, *, jitter=False):
-    path = directory / ".last-request"
+    """Per-destination-host rate limiter.
 
-    def before_request():
+    Target servers keep a strict >=1.0s spacing (plus optional jitter) per host for stealth, while
+    unrelated hosts and fast passive resolvers/providers run concurrently in independent buckets
+    without sleeping inside the global lock.
+    """
+    scope_key = str(Path(directory).resolve())
+
+    def before_request(host=None):
+        bucket = (host or "__default__").lower()
+        interval = FAST_PROVIDERS.get(bucket, 1.0)
+        extra = random.uniform(0.05, 0.25) if jitter and bucket not in FAST_PROVIDERS else 0.0
         with RATE_LOCK:
-            now = time.time()
-            if path.exists():
-                wait = float(path.read_text(encoding="ascii")) + 1 - now
-                if wait > 2:
-                    raise ValueError("Host clock moved backwards during rate limiting")
-                time.sleep(max(0, wait) + (random.uniform(0.05, 0.25) if jitter else 0))
-            path.write_text(str(time.time()), encoding="ascii")
+            now = time.monotonic()
+            ready_at = max(now, RATE_BUCKETS.get((scope_key, bucket), 0.0))
+            RATE_BUCKETS[(scope_key, bucket)] = ready_at + interval + extra
+            wait = ready_at - now
+        if wait > 0:
+            time.sleep(wait)
 
     return before_request
 
@@ -294,6 +379,9 @@ def observe(db, edge, platform, facts, sha256, rows=()):
     for row in rows:
         key = (row.get("secret_type"), row.get("secret_value_hash"))
         if key[1] and key in known:
+            reveal = row.pop("_reveal", None) if isinstance(row, dict) else None
+            if reveal:
+                db.remember_secret(key[1], reveal)
             # The same secret seen again (another page, path or run): count it, don't open a duplicate finding.
             existing = db.planner["artifacts"][known[key]]
             existing["occurrences"] = existing.get("occurrences", 1) + 1
@@ -434,7 +522,8 @@ def run(args, db, directory):
 
 
 BATCH_COMMANDS = {"dnsx-all": "dnsx", "httpx-all": "httpx", "probe-all": "probe"}
-FOLLOWUP_COMMANDS = {"verify", "exposures", "origin", "github-pivot", "takeover", "dns-records", "vulns"}
+FOLLOWUP_COMMANDS = {"verify", "exposures", "origin", "github-pivot", "takeover", "dns-records", "vulns",
+                     "github-events", "urlscan", "huggingface", "github-search", "packages", "cloud-recon"}
 VENDOR_ORGS = orgs.VENDOR_ORGS
 
 
@@ -480,7 +569,246 @@ def run_followup(args, catalog, slug, named, directory, scope_path):
         return run_dns_records(args, catalog, slug, named, directory, scope)
     if args.command == "vulns":
         return run_vulns(args, catalog, slug, named, directory, scope)
+    if args.command == "github-events":
+        return run_github_events(args, catalog, slug, named, directory, scope)
+    if args.command == "urlscan":
+        return run_urlscan(args, catalog, slug, named, directory, scope)
+    if args.command == "huggingface":
+        return run_huggingface(args, catalog, slug, named, directory, scope)
+    if args.command == "github-search":
+        return run_github_search(args, catalog, slug, named, directory, scope)
+    if args.command == "packages":
+        return run_packages(args, catalog, slug, named, directory, scope)
+    if args.command == "cloud-recon":
+        return run_cloud_recon(args, catalog, slug, named, directory, scope)
     return run_github_pivot(args, catalog, slug, named, directory, scope)
+
+
+def run_urlscan(args, catalog, slug, named, directory, scope):
+    target = user_seed("domain", args.target)
+    if scrub(target) != target or scope.excluded(target):
+        raise ValueError("Invalid or excluded collection target")
+    network = Network(scope, "passive", rate_limit(directory))
+    facts, sha256, rows, platform = urlscan_passive.collect(network, target, limit=args.limit)
+
+    def write(db):
+        edge = pivot(db, "domain", target, "urlscan", "passive")
+        recorded = observe(db, edge, platform, facts, sha256, rows)
+        urls = [url for url in facts.get("url_references", []) if "[redacted]" not in url]
+        findings = list(dict.fromkeys(
+            [*recorded["findings"], *record_references(db, edge, urls, recorded["artifact"])]
+        ))
+        return {**recorded, "findings": findings, "hostnames": facts.get("hostnames", []),
+                "url_references": urls, "result_count": facts.get("result_count", 0)}
+
+    return record_case(catalog, slug, named, directory, write)
+
+
+def run_huggingface(args, catalog, slug, named, directory, scope):
+    author = args.org.strip()
+    if scrub(author) != author:
+        raise ValueError("Expected a non-credential HuggingFace handle")
+    network = Network(scope, "passive", rate_limit(directory))
+    facts, sha256, rows, platform = huggingface_passive.collect(network, author, limit=args.limit)
+
+    def write(db):
+        edge = pivot(db, "organization", author, "huggingface", "passive")
+        recorded = observe(db, edge, platform, facts, sha256, rows)
+        findings = list(recorded["findings"])
+        for exposed in facts.get("exposed_files", [])[:20]:
+            lead = db.record("artifacts", {
+                "pivot": edge, "confidence": "inferred", "related": recorded["artifact"],
+                "relationship": "exposed_hub_file",
+                "facts": {**exposed, "note": f"Public HuggingFace {exposed['kind']} {exposed['repo']} publishes {exposed['file']}."},
+            })
+            findings.append(db.finding(lead, "exposed_storage"))
+        return {**recorded, "findings": list(dict.fromkeys(findings)), "facts": facts}
+
+    return record_case(catalog, slug, named, directory, write)
+
+
+def run_github_search(args, catalog, slug, named, directory, scope):
+    target = user_seed("domain", args.domain)
+    if scrub(target) != target or scope.excluded(target):
+        raise ValueError("Invalid or excluded collection target")
+    network = Network(scope, "passive", rate_limit(directory))
+    facts, sha256, rows, platform = github_search.collect(network, target, limit=args.limit)
+
+    def write(db):
+        edge = pivot(db, "domain", target, "github-search", "passive")
+        recorded = observe(db, edge, platform, facts, sha256, rows)
+        findings = list(recorded["findings"])
+        for hit in facts.get("code_matches", [])[:20]:
+            lead = db.record("artifacts", {
+                "pivot": edge, "confidence": "inferred", "related": recorded["artifact"],
+                "relationship": "public_code_reference",
+                "facts": {**hit, "note": f"Public repository {hit['repo']} references {target} in {hit['path']}."},
+            })
+            findings.append(db.finding(lead, "shadow_it"))
+        return {**recorded, "findings": list(dict.fromkeys(findings)), "facts": facts}
+
+    return record_case(catalog, slug, named, directory, write)
+
+
+def run_packages(args, catalog, slug, named, directory, scope):
+    target = user_seed("domain", args.root)
+    if scrub(target) != target or scope.excluded(target):
+        raise ValueError("Invalid or excluded collection target")
+    network = Network(scope, "passive", rate_limit(directory))
+    facts, sha256, rows, platform = package_recon.collect(
+        network, Investigation(directory, named=named), target, org=args.org
+    )
+
+    def write(db):
+        edge = pivot(db, "domain", target, "packages", "passive")
+        recorded = observe(db, edge, platform, facts, sha256, rows)
+        findings = list(recorded["findings"])
+        for pkg in facts.get("unclaimed_packages", []):
+            lead = db.record("artifacts", {
+                "pivot": edge, "confidence": "inferred", "related": recorded["artifact"],
+                "relationship": "unclaimed_scoped_package",
+                "facts": {
+                    "package": pkg,
+                    "severity": "high",
+                    "note": f"Source maps reference {pkg}, which returns 404 on the public npm registry "
+                            "(potential dependency confusion / namespace takeover risk).",
+                },
+            })
+            findings.append(db.finding(lead, "exposed_service"))
+        for leaked_file in facts.get("packaged_sensitive_files", [])[:20]:
+            lead = db.record("artifacts", {
+                "pivot": edge, "confidence": "inferred", "related": recorded["artifact"],
+                "relationship": "packaged_sensitive_file",
+                "facts": {
+                    **leaked_file,
+                    "note": f"Published npm tarball {leaked_file['package']} bundles {leaked_file['file']}.",
+                },
+            })
+            findings.append(db.finding(lead, "exposed_storage"))
+        return {**recorded, "findings": list(dict.fromkeys(findings)), "facts": facts}
+
+    return record_case(catalog, slug, named, directory, write)
+
+
+def run_cloud_recon(args, catalog, slug, named, directory, scope):
+    target = user_seed("domain", args.target)
+    if scrub(target) != target or scope.excluded(target):
+        raise ValueError("Invalid or excluded collection target")
+    network = Network(scope, "passive", rate_limit(directory))
+    facts, sha256, platform = cloud_passive.collect(
+        network, Investigation(directory, named=named), target, keyword=args.keyword
+    )
+
+    def write(db):
+        edge = pivot(db, "domain", target, "cloud-recon", "passive")
+        recorded = observe(db, edge, platform, facts, sha256)
+        findings = list(recorded["findings"])
+        for asset in facts.get("cloud_assets", []):
+            if asset.get("access") == "open":
+                lead = db.record("artifacts", {
+                    "pivot": edge, "confidence": "inferred", "related": recorded["artifact"],
+                    "relationship": "reported_open_storage",
+                    "facts": {
+                        **asset,
+                        "severity": "high",
+                        "note": f"Open {asset['service']} storage or Realtime DB discovered at {asset['url']}.",
+                    },
+                })
+                findings.append(db.finding(lead, "exposed_storage"))
+        return {**recorded, "findings": list(dict.fromkeys(findings)), "facts": facts}
+
+    return record_case(catalog, slug, named, directory, write)
+
+
+def run_github_events(args, catalog, slug, named, directory, scope):
+    account = (args.org or args.user or "").strip()
+    is_org = bool(args.org)
+    if not sweep_engine.GITHUB_ORG.fullmatch(account) or scrub(account) != account:
+        raise ValueError("Expected a valid GitHub handle")
+    if is_org and account.lower() in VENDOR_ORGS:
+        raise ValueError(f"{account} is a common third-party vendor, not the target's organization")
+    network = Network(scope, "passive", rate_limit(directory))
+    observations, etag, event_id, inspected, summary = github_events.collect(
+        network, account, organization=is_org, max_commits=args.max_commits
+    )
+
+    def write(db):
+        edge = pivot(db, "organization" if is_org else "github_user", account, "github-events", "passive")
+        artifacts, findings = [], []
+        for facts, sha256, rows, platform in observations:
+            recorded = observe(db, edge, platform, facts, sha256, rows)
+            artifacts.append(recorded["artifact"])
+            findings.extend(recorded["findings"])
+        for repo in summary.get("newly_public_repos", []):
+            lead = db.record("artifacts", {
+                "pivot": edge, "confidence": "inferred", "related": artifacts[0],
+                "relationship": "newly_public_repository",
+                "facts": {"repo": repo, "note": f"Repository {repo} was recently switched from private to public."},
+            })
+            artifacts.append(lead)
+            findings.append(db.finding(lead, "shadow_it"))
+        return {
+            "artifacts": artifacts,
+            "findings": list(dict.fromkeys(findings)),
+            "etag": etag,
+            "latest_event_id": event_id,
+            "inspected_commits": inspected,
+            "summary": summary,
+        }
+
+    return record_case(catalog, slug, named, directory, write)
+
+
+def run_watch_command(args, catalog, slug, named, directory, scope_path):
+    if args.stop:
+        return watch.request_stop(directory)
+    scope = Scope(scope_path)
+    domains = [user_seed("domain", item) for item in args.domains]
+    for item in domains:
+        if scope.excluded(item):
+            raise ValueError(f"Seed {item} is excluded by investigation scope")
+    orgs_list = [item.strip() for item in args.orgs if item.strip()]
+    for org in orgs_list:
+        if not sweep_engine.GITHUB_ORG.fullmatch(org) or org.lower() in VENDOR_ORGS:
+            raise ValueError(f"Invalid or third-party vendor GitHub organization: {org[:60]!r}")
+    reprobe = [endpoint(item) for item in args.reprobe_hosts]
+    ct_lines = read_stdin().decode("utf-8", errors="replace").splitlines() if args.ct_stdin else None
+    if not (domains or orgs_list or reprobe or ct_lines is not None):
+        raise ValueError("watch needs at least one --domain, --org, --reprobe host, or --ct-stdin stream")
+
+    def record_obs(seed_kind, seed_val, source, mode, platform, facts, sha256, rows):
+        def write(db):
+            edge = pivot(db, seed_kind, scrub(seed_val), source, mode)
+            return observe(db, edge, scrub(platform), clean_facts(facts), sha256, rows)
+
+        return record_case(catalog, slug, named, directory, write)
+
+    def execute_cmd(arguments):
+        return sub_dispatch(args, slug, named, *arguments)
+
+    webhook = (args.webhook_url or os.getenv("GHOSTRECON_WEBHOOK_URL") or "").strip()
+    if webhook:
+        watch.validate_webhook_url(webhook)
+    echo = None if args.quiet else (lambda line: print(line, file=sys.stderr, flush=True))
+    return watch.run_watch(
+        directory,
+        named=named,
+        scope=scope,
+        domains=domains,
+        orgs=orgs_list,
+        brands=args.brands,
+        mode=args.mode,
+        auto_sweep=args.auto_sweep,
+        reprobe_hosts=reprobe,
+        ct_stream_lines=ct_lines,
+        webhook_url=webhook or None,
+        interval=args.interval,
+        max_cycles=args.max_cycles,
+        rate_limiter=rate_limit(directory),
+        record_observation=record_obs,
+        execute_command=execute_cmd,
+        echo=echo,
+    )
 
 
 def run_vulns(args, catalog, slug, named, directory, scope):
@@ -598,6 +926,9 @@ def run_exposures(args, catalog, slug, named, directory, scope):
             findings.extend(recorded["findings"])
             if followup.reportable(facts) or facts.get("disclosure"):
                 findings.append(db.finding(recorded["artifact"], "exposed_service"))
+            if facts.get("url_references"):
+                urls = [url for url in facts["url_references"] if "[redacted]" not in url]
+                findings.extend(record_references(db, edge, urls, recorded["artifact"]))
         evidence = sorted(sha256 for _, sha256, _, _ in found)
         summary_id = observe(db, edge, "ghostrecon-exposures", summary, followup.json_digest([summary, evidence]))
         return {"artifacts": [summary_id["artifact"], *artifacts], "findings": list(dict.fromkeys(findings)),
@@ -1236,6 +1567,8 @@ def dispatch(args):
             return edit_scope(args, scope_path)
     if args.command == "auto":
         return start_sweep(args, catalog, slug, named, directory, scope_path)
+    if args.command == "watch":
+        return run_watch_command(args, catalog, slug, named, directory, scope_path)
     if args.command in BATCH_COMMANDS:
         return run_batch(args, catalog, slug, named, directory, scope_path)
     if args.command in FOLLOWUP_COMMANDS:
@@ -1272,12 +1605,20 @@ def dispatch(args):
     return result
 
 
-READ_ONLY = {"status", "workspace", "diff", "export-iocs", "report", "plan"}
+READ_ONLY = {"status", "workspace", "diff", "export-iocs", "report", "plan", "reveal"}
 
 
 def execute_read(args, db, catalog, slug, named, directory):
     if args.command == "diff":
         return run_delta.describe(db, overlaps.for_case(catalog, slug) if named else [])
+    if args.command == "reveal":
+        if not re.fullmatch(r"[a-f0-9]{64}", args.value_hash or ""):
+            raise ValueError("Expected a 64-character secret_value_hash")
+        record = vault.get(directory, args.value_hash)
+        if not record:
+            raise ValueError("No retained value for that credential (it predates retention, or was never stored)")
+        return {"value": record.get("value", ""), "context": record.get("context", ""),
+                "secret_type": record.get("secret_type", ""), "source_platform": record.get("source_platform", "")}
     if args.command == "workspace":
         return {**db.snapshot(), "case_slug": slug if named else "legacy",
                 "layout": cases.read(directory / "layout.json", {})}

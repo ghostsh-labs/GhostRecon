@@ -15,3 +15,8 @@ state/*
 *.db
 .env
 identities.*.yaml
+vault.json
+.ghostrecon-vault-*
+watch_state.json
+alerts.jsonl
+.ghostrecon-watch-*

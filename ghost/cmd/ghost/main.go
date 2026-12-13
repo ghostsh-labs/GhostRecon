@@ -78,7 +78,8 @@ func main() {
 	}
 	host := listener.Addr().String()
 	options := server.Options{StateDir: indexDir, CasesDir: catalogDir(bridge, indexDir),
-		Sweeps: &agent.Sweeper{Bridge: bridge, LogDir: indexDir}}
+		Sweeps: &agent.Sweeper{Bridge: bridge, LogDir: indexDir},
+		Watches: &agent.Watcher{Bridge: bridge, LogDir: indexDir}}
 	dashboard := &http.Server{Handler: server.NewDashboard(bridge, host, index, options), ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: 10 * time.Second, WriteTimeout: agent.AskTimeout + 10*time.Second, IdleTimeout: 30 * time.Second}
 	log.Printf("GhostRecon dashboard at http://%s", host)

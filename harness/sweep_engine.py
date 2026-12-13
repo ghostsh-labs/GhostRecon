@@ -27,9 +27,10 @@ from pathlib import Path
 
 from . import batch, checks, planner_context, reasoning, sweep_tools, untrusted, vulns
 from . import followup
+from .collectors import package_recon
 from .collectors.active_probe import action_named
 from .ioc_export import indicators, normalize
-from .orgs import VENDOR_ORGS
+from .orgs import HF_VENDOR_ORGS, VENDOR_ORGS
 from .overlaps import repositories
 from .scope import domain, ip, seed
 from .takeover import service_for
@@ -47,6 +48,7 @@ ASSET_SAMPLE = 40
 RECENT_SAMPLE = 30
 ALREADY_RUN_SAMPLE = 120
 ANALYZE_SAMPLE = 20
+MAX_ANALYZE_CHUNKS = 6
 STOP_FILE = "sweep.stop"
 LOCK_FILE = "sweep.lock"
 HEARTBEAT_SECONDS = 5
@@ -55,7 +57,7 @@ GITHUB_REPO = re.compile(r"https://github\.com/([A-Za-z0-9-]{1,39})/([A-Za-z0-9_
 # Subdomain sources: one run on the root domain already covers every subdomain beneath it. dns_records reads the
 # mail and policy records, which live on the root domain.
 ROOT_ONLY = {"ct", "subfinder", "amass", "harvester", "gau", "dnstwist", "cloud_enum", "dns_records", "vulns",
-             *sweep_tools.BATCH}
+             "urlscan", "github_search", "packages", "cloud_recon", *sweep_tools.BATCH}
 # With this many hosts unchecked by a tool, the single-host form is refused in favor of the batch form.
 BATCH_THRESHOLD = 3
 # Failures that may clear on a retry (rate limits, timeouts). A pair is tried at most TRANSIENT_ATTEMPTS times per
@@ -86,6 +88,8 @@ CDN_ASNS = {"AS13335", "AS209242", "AS54113", "AS20940", "AS16625", "AS60068", "
 SOURCE_TOOL = {"ct": "ct", "archive": "archive", "tenant": "tenant", "pdns": "pdns", "ioc-enrich": "ioc",
                "github-inventory": "scan-github", "probe": "probe", "dns": "dnsx", "verify": "verify",
                "exposures": "exposures", "origin": "origin", "github-pivot": "github_pivot",
+               "github-events": "github_events", "urlscan": "urlscan", "huggingface": "huggingface",
+               "github-search": "github_search", "packages": "packages", "cloud-recon": "cloud_recon",
                "takeover": "takeover", "bgp": "netblocks", "dns-records": "dns_records", "vulns": "vulns"}
 # Registrant names that mean an IP sits in shared hosting or a CDN, so the ASN's netblocks are not the
 # target's own estate and must never be surfaced as a lead to enumerate. Matched at a word start, so
@@ -97,8 +101,8 @@ SHARED_HOSTS = re.compile(
 # Sources whose ``hostnames`` are the host's CNAME chain (not SANs, page links or reverse names).
 DNS_SOURCES = {"dns", "run-dnsx", "import-dnsx"}
 MAX_LEADS = 25
-LEAD_ORDER = ("hypothesis_check", "endpoint_reference", "dangling_cname", "cdn_fronted_host", "org_reference", "asn_reference",
-              "unverified_exposure", "analyst_note")
+LEAD_ORDER = ("hypothesis_check", "endpoint_reference", "dangling_cname", "cdn_fronted_host", "org_reference",
+              "hf_org_reference", "asn_reference", "unverified_exposure", "analyst_note")
 
 RELATIONSHIPS = ("shared_infrastructure", "possible_ownership", "possible_alias", "third_party_hosting",
                  "environment_hint")
@@ -516,7 +520,7 @@ def severity(impact, preconditions):
     return "low" if impact == "information" else "info"
 
 
-def review_payload(db, candidates):
+def review_payload(db, candidates, engine="claude"):
     """The reviewer's prompt for ``candidates`` [(analyst item, confirmed artifact id)] and the ids it shows."""
     tag = untrusted.nonce()
     planner = db.planner
@@ -530,7 +534,8 @@ def review_payload(db, candidates):
                       "quoted_excerpt": untrusted.block(scrub(str(item.get("quoted_excerpt", "")))[:200], tag),
                       "evidence": untrusted.block(json.dumps(artifact.get("facts"), ensure_ascii=True)[:1500], tag)})
     payload = {"instructions": REVIEWER_SYSTEM + "\n" + untrusted.rule(tag), "candidates": shown}
-    while len(json.dumps(payload, ensure_ascii=True)) > reasoning.TURN_BYTES - 512 and len(shown) > 1:
+    limit = reasoning.turn_bytes(engine) - 512
+    while len(json.dumps(payload, ensure_ascii=True)) > limit and len(shown) > 1:
         shown = payload["candidates"] = shown[:len(shown) // 2]
     return payload, [row["id"] for row in shown]
 
@@ -690,6 +695,17 @@ def collect_leads(db, root_domain, cdn, done):
         if ("github_pivot", handle) not in done:
             add(digest(f"org:{handle}".encode()), "org_reference", handle,
                 f"GitHub organization {handle} is linked from the target's evidence", "")
+    hf_orgs = sorted({
+        handle
+        for art in artifacts.values()
+        if art.get("confidence") == "confirmed" and isinstance(art.get("facts"), dict)
+        for handle in (art["facts"].get("huggingface_orgs") or [])
+        if isinstance(handle, str) and handle.lower() not in {v.lower() for v in HF_VENDOR_ORGS}
+    })
+    for handle in hf_orgs:
+        if ("huggingface", handle) not in done:
+            add(digest(f"hf:{handle}".encode()), "hf_org_reference", handle,
+                f"HuggingFace organization/author {handle} is linked from the target's evidence", "")
     for artifact in artifacts.values():
         facts = artifact.get("facts")
         if artifact.get("confidence") != "confirmed" or not isinstance(facts, dict):
@@ -948,11 +964,12 @@ class Sweep:
         if self.hints:
             payload["unexplored"] = self.hints
         # Stay inside the engine's request ceiling by thinning the longest lists.
+        limit = reasoning.turn_bytes(self.cfg.engine) - 512
         for key in ("already_run", "failed", "leads", "assets", "recent_discoveries", "outside_active_scope",
                     "aliases_outside_scope", "unexplored"):
             if key not in payload:
                 continue
-            while len(json.dumps(payload, ensure_ascii=True)) > reasoning.TURN_BYTES - 512:
+            while len(json.dumps(payload, ensure_ascii=True)) > limit:
                 if key == "assets":
                     biggest = max(payload["assets"], key=lambda kind: len(payload["assets"][kind]))
                     if len(payload["assets"][biggest]) <= 5:
@@ -986,6 +1003,16 @@ class Sweep:
                 candidates.append(("exposures", host, "a resolving host whose well-known paths were never checked"))
         for url in assets.get("url", []):
             candidates.append(("verify", url, "a published or archived URL that was never requested"))
+        for handle in assets.get("github_org", []):
+            candidates.append(("github_events", handle, "recent public GitHub pushes and force-pushed commit diffs "
+                                                        "were never scanned for secrets"))
+        for lead in self.leads:
+            if lead["type"] == "hf_org_reference":
+                candidates.append(("huggingface", lead["target"], "linked HuggingFace account was never checked for "
+                                                                  "leaked files or tokens"))
+        if self.root_domain and package_recon.case_scoped_packages(db):
+            candidates.append(("packages", self.root_domain, "custom @scope/pkg dependencies from source maps were "
+                                                             "never checked for unclaimed npm takeover risk"))
         hints = []
         for name, target, why in candidates:
             try:
@@ -1020,8 +1047,10 @@ class Sweep:
         host = followup.parse_url(target)[0] if kind == "url" else target
         if kind in {"domain", "ip", "url"} and self.cfg.scope.excluded(host):
             raise Rejected(f"{host} is excluded by the case scope")
-        if name == "github_pivot" and target.lower() in VENDOR_ORGS:
+        if name in {"github_pivot", "github_events"} and target.lower() in VENDOR_ORGS:
             raise Rejected(f"{target} is a common vendor organization, not the target's")
+        if name == "huggingface" and target.lower() in {item.lower() for item in HF_VENDOR_ORGS}:
+            raise Rejected(f"{target} is a common vendor or HuggingFace route, not the target's")
         if name in sweep_tools.BATCH:
             # A batch filters its own hosts (exclusions, and scope for active tools), so it is judged by what it
             # still has to check rather than by the root's own scope entry or by earlier runs.
@@ -1219,23 +1248,66 @@ class Sweep:
 
     # Analyzer --------------------------------------------------------------------------
 
+    @staticmethod
+    def _analysis_rank(artifact):
+        """Prioritize substantive observations ahead of batch wrappers and empty/error responses."""
+        if artifact.get("source_platform") == "ghostrecon-batch":
+            return 3
+        facts = artifact.get("facts")
+        if isinstance(facts, dict):
+            status = facts.get("http_status")
+            if (facts.get("disclosure") or facts.get("exposed") or facts.get("url_references")
+                    or facts.get("source_map_path") or facts.get("script_path") or facts.get("services")
+                    or facts.get("cname_target") or facts.get("dmarc_policy")
+                    or (isinstance(status, int) and 200 <= status < 300)):
+                return 0
+            if isinstance(status, int) and not 200 <= status < 300:
+                return 2
+            return 1
+        return 1 if facts else 2
+
     def analyze(self, db, new_ids):
+        planner = db.planner
+        eligible = [uid for uid in new_ids
+                    if uid in planner["artifacts"] and planner["artifacts"][uid].get("secret_type") != "session_cookie"
+                    and ("facts" in planner["artifacts"][uid] or "masked_preview" in planner["artifacts"][uid])]
+        if len(eligible) > ANALYZE_SAMPLE:
+            eligible = sorted(eligible, key=lambda uid: self._analysis_rank(planner["artifacts"][uid]))
+        total_findings = 0
+        chunks = 0
+        cursor = 0
+        while cursor < len(eligible) and chunks < MAX_ANALYZE_CHUNKS and not self.stopping():
+            batch_ids = eligible[cursor:cursor + ANALYZE_SAMPLE]
+            consumed, count = self._analyze_chunk(db, batch_ids)
+            total_findings += count
+            cursor += max(1, consumed)
+            chunks += 1
+            if cursor < len(eligible) and chunks < MAX_ANALYZE_CHUNKS:
+                db = self.load()
+        return total_findings
+
+    def _analyze_chunk(self, db, chunk_ids):
         planner = db.planner
         tag = untrusted.nonce()
         shown = []
-        for uid in new_ids[:ANALYZE_SAMPLE]:
+        for uid in chunk_ids:
             artifact = planner["artifacts"][uid]
             pivot = planner["pivots"][artifact["pivot"]]
+            body = artifact.get("facts") if "facts" in artifact else {
+                key: artifact[key] for key in ("secret_type", "masked_preview", "classification", "repo_or_url", "file_path")
+                if key in artifact}
             shown.append({"artifact": uid, "artifact_sha256": artifact.get("sha256_of_evidence", ""),
                           "collector": pivot["source"], "seed": planner["seeds"][pivot["seed"]]["value"],
                           "summary": planner_context.summaries(pivot["source"], artifact.get("facts")),
-                          "content": untrusted.block(json.dumps(artifact.get("facts"), ensure_ascii=True)[:700], tag)})
+                          "content": untrusted.block(json.dumps(body, ensure_ascii=True)[:700], tag)})
         tools = [{"name": name, "targets": list(tool.kinds), "does": tool.summary.split(". ")[0][:110]}
                  for name, tool in self.usable.items()]
         payload = {"instructions": ANALYZER_SYSTEM + "\n" + untrusted.rule(tag), "relationships": list(RELATIONSHIPS),
                    "exposure_categories": list(EXPOSURE_CATEGORIES), "tools": tools, "artifacts": shown}
-        while len(json.dumps(payload, ensure_ascii=True)) > reasoning.TURN_BYTES - 512 and len(shown) > 1:
+        limit = getattr(reasoning, "turn_bytes", lambda _e=None: reasoning.TURN_BYTES)(self.cfg.engine) - 512
+        while len(json.dumps(payload, ensure_ascii=True)) > limit and len(shown) > 1:
             shown = payload["artifacts"] = shown[:len(shown) // 2]
+        consumed = len(shown)
         self.note("analyzer", "round", f"Analyzing {len(shown)} new artifact(s)")
         reply, invocation = self.call_engine("analyzer", payload)
         data = extract_json(reply, "{") or {}
@@ -1256,7 +1328,7 @@ class Sweep:
         if not observations and not exposures:
             self.note("analyzer", "analysis", "No inferred observations this round"
                       + (f" ({dropped} invalid item(s) dropped)" if dropped else ""), invocation=invocation)
-            return 0
+            return consumed, 0
         # Two gates before anything is confirmed, both outside the state lock. First the evidence gate (code, no
         # model): the excerpt must be verbatim in evidence that was actually served. Then the skeptical reviewer.
         proven = {index: excerpt_verified(db, item.get("artifact_sha256"), item.get("quoted_excerpt"))
@@ -1328,7 +1400,7 @@ class Sweep:
                   + (f", {untestable} kept as notes (no check could settle them)" if untestable else "")
                   + (f"; {dropped} invalid item(s) dropped" if dropped else ""),
                   artifacts=recorded, invocation=invocation)
-        return len(set(findings))
+        return consumed, len(set(findings))
 
     def hypothesis_test(self, db, item, assets):
         """The check an exposure lead names, validated like a planner step: {"tool", "target", "state"}, or None
@@ -1413,7 +1485,8 @@ class Sweep:
                           "evidence": items})
             by_id[f"h{index}"] = (fid, evidence)
         payload = {"instructions": JUDGE_SYSTEM + "\n" + untrusted.rule(tag), "hypotheses": shown}
-        while len(json.dumps(payload, ensure_ascii=True)) > reasoning.TURN_BYTES - 512 and len(shown) > 1:
+        judge_limit = reasoning.turn_bytes(self.cfg.engine) - 512
+        while len(json.dumps(payload, ensure_ascii=True)) > judge_limit and len(shown) > 1:
             shown = payload["hypotheses"] = shown[:len(shown) // 2]
         ids = [row["id"] for row in shown]
         self.note("reviewer", "round", f"Judging {len(ids)} hypothesis check(s) against their evidence")
@@ -1475,7 +1548,7 @@ class Sweep:
         A failed call or a malformed reply confirms nothing: those exposures stay leads to check."""
         if not candidates:
             return {}, None
-        payload, ids = review_payload(db, candidates)
+        payload, ids = review_payload(db, candidates, engine=self.cfg.engine)
         self.note("reviewer", "round", f"Reviewing {len(ids)} exposure(s) the analyst wants to confirm")
         try:
             reply, invocation = self.call_engine("reviewer", payload)
@@ -1735,7 +1808,7 @@ def review_confirmed(directory, *, named, engine, describe, invoke=None):
         try:
             for start in range(0, len(candidates), REVIEW_SAMPLE):
                 chunk = candidates[start:start + REVIEW_SAMPLE]
-                payload, ids = review_payload(db, [(item, uid) for _, item, uid in chunk])
+                payload, ids = review_payload(db, [(item, uid) for _, item, uid in chunk], engine=engine)
                 started = now()
                 try:
                     reply, error = invoke(engine, payload), ""

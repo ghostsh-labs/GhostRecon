@@ -92,6 +92,22 @@ func newHandler(backend Backend, host string, cases *caseRoutes) http.Handler {
 		result, err := backend.Triage(r.Context(), request.Finding, request.Status, request.Escalate)
 		reply(w, result, err)
 	})
+	// Reveal returns a retained credential value in the clear. It is POST so decode() enforces the same-origin,
+	// JSON-only check (the server is already loopback-bound), and it exists only for cases.
+	mux.HandleFunc("POST /api/reveal", func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Hash string
+		}
+		if !decode(w, r, &request, host) {
+			return
+		}
+		if cases == nil {
+			http.Error(w, "Reveal is available only for cases.", http.StatusNotFound)
+			return
+		}
+		result, err := cases.backend.RevealCase(r.Context(), r.URL.Query().Get("case"), request.Hash)
+		reply(w, result, err)
+	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")

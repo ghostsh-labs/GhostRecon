@@ -15,7 +15,7 @@ import secrets as random_tokens
 from urllib.parse import urlsplit
 
 from . import web_posture
-from .collectors.active_probe import Title
+from .collectors.active_probe import SAFE_PATH, Title, action_named
 from .pivots import certificate_pivots
 from .recon import clean_facts, observation
 from .scope import endpoint, ip
@@ -30,7 +30,10 @@ LOGIN_TEXT = re.compile(r"(?i)\b(?:sign in|log in|login required|unauthori[sz]ed
 # path -> (severity, signature that proves the file is what its name says)
 EXPOSURE_PATHS = {
     "/.git/HEAD": ("high", re.compile(r"^(?:ref: refs/|[0-9a-f]{40}\s*$)")),
+    "/.git/config": ("high", re.compile(r"(?m)^\[(?:core|remote\s+\"[^\"]+\")\]")),
     "/.env": ("high", re.compile(r"(?m)^[A-Z][A-Z0-9_]{1,63}=")),
+    "/.env.production": ("high", re.compile(r"(?m)^[A-Z][A-Z0-9_]{1,63}=")),
+    "/docker-compose.yml": ("high", re.compile(r"(?m)^(?:services|version)\s*:")),
     "/server-status": ("high", re.compile(r"(?i)Apache Server Status|Server Version:")),
     "/swagger.json": ("medium", re.compile(r"\"(?:swagger|openapi)\"\s*:")),
     "/openapi.json": ("medium", re.compile(r"\"(?:swagger|openapi)\"\s*:")),
@@ -39,14 +42,102 @@ EXPOSURE_PATHS = {
     "/graphql": ("medium", re.compile(r"(?i)graphql|\"errors\"\s*:\s*\[|\"data\"\s*:")),
     "/.well-known/openid-configuration": ("info", re.compile(r"\"issuer\"\s*:")),
     "/.well-known/jwks.json": ("info", re.compile(r"\"keys\"\s*:\s*\[")),
+    "/.well-known/agent.json": ("medium", re.compile(r"\"(?:capabilities|skills)\"\s*:")),
+    "/.well-known/ai-plugin.json": ("info", re.compile(r"\"schema_version\"\s*:")),
+    "/api/tags": ("high", re.compile(r"\"models\"\s*:\s*\[")),
+    "/v1/models": ("high", re.compile(
+        r"\"object\"\s*:\s*\"list\"[\s\S]{0,400}\"data\"\s*:\s*\[|\"data\"\s*:\s*\[[\s\S]{0,400}\"object\"\s*:\s*\"model\""
+    )),
+    "/mcp": ("high", re.compile(r"\"jsonrpc\"\s*:\s*\"2\.0\"|^event:\s*endpoint", re.M)),
     "/actuator/health": ("info", re.compile(r"\"status\"\s*:")),
     "/actuator/env": ("high", re.compile(r"\"(?:propertySources|activeProfiles)\"\s*:")),
+    "/actuator/heapdump": ("critical", None),
     "/metrics": ("medium", re.compile(r"(?m)^# (?:HELP|TYPE) ")),
     "/phpinfo.php": ("high", re.compile(r"(?i)phpinfo\(\)|PHP Version")),
     "/debug/vars": ("high", re.compile(r"\"(?:memstats|cmdline)\"\s*:")),
 }
-# Never store a preview of these bodies: they are where raw secrets live. /.env keeps variable names only.
-SENSITIVE = {"/.env", "/actuator/env", "/phpinfo.php", "/debug/vars", "/server-status"}
+# Never store a preview of these bodies: they are where raw secrets live. /.env* keeps variable names only.
+SENSITIVE = {"/.env", "/.env.production", "/.git/config", "/docker-compose.yml", "/actuator/env",
+             "/actuator/heapdump", "/phpinfo.php", "/debug/vars", "/server-status"}
+ENV_PATHS = {"/.env", "/.env.production"}
+HEAD_ONLY_EXPOSURES = {"/actuator/heapdump"}
+OPENAPI_PATHS = {"/swagger.json", "/openapi.json", "/v2/api-docs", "/v3/api-docs"}
+INTERNAL_HOST = re.compile(r"(?i)(?:\.(?:internal|local|corp|lan|cluster\.local|elb\.amazonaws\.com|svc)$|^10\.|^192\.168\.|^172\.(?:1[6-9]|2\d|3[01])\.)")
+
+
+def openapi_facts(network, host, text):
+    """Extract in-scope server hostnames, internal server URL disclosures, and auth-free concrete GET routes
+    from an already-fetched OpenAPI / Swagger JSON document (zero extra HTTP requests)."""
+    try:
+        spec = json.loads(text)
+    except ValueError:
+        return {}
+    if not isinstance(spec, dict):
+        return {}
+    in_scope_hosts = set()
+    internal_servers = set()
+    base_prefix = ""
+    if isinstance(spec.get("basePath"), str) and spec["basePath"].startswith("/"):
+        base_prefix = spec["basePath"].rstrip("/")
+    server_urls = []
+    if isinstance(spec.get("host"), str) and spec["host"]:
+        server_urls.append("https://" + spec["host"].strip())
+    for item in (spec.get("servers") or [])[:15] if isinstance(spec.get("servers"), list) else []:
+        if isinstance(item, dict) and isinstance(item.get("url"), str):
+            raw_url = item["url"].strip()
+            if raw_url.startswith("/") and not base_prefix:
+                base_prefix = raw_url.rstrip("/")
+            elif "://" in raw_url:
+                server_urls.append(raw_url)
+    for raw_url in server_urls:
+        try:
+            parts = urlsplit(raw_url)
+            srv_host = (parts.hostname or "").strip().lower()
+        except ValueError:
+            continue
+        if not srv_host:
+            continue
+        if INTERNAL_HOST.search(srv_host):
+            internal_servers.add(srv_host[:160])
+            continue
+        try:
+            clean = endpoint(srv_host)
+        except ValueError:
+            continue
+        if not base_prefix and parts.path not in ("", "/"):
+            base_prefix = parts.path.rstrip("/")
+        if clean != host and network.scope.includes(clean) and not network.scope.excluded(clean):
+            in_scope_hosts.add(clean)
+
+    global_sec = spec.get("security")
+    global_unauth = not global_sec
+    paths_obj = spec.get("paths") if isinstance(spec.get("paths"), dict) else {}
+    authority = f"[{host}]" if ":" in host else host
+    unauth_urls = []
+    for raw_route, methods in list(paths_obj.items())[:200]:
+        if not isinstance(raw_route, str) or not raw_route.startswith("/") or "{" in raw_route or "}" in raw_route:
+            continue
+        if not isinstance(methods, dict) or not isinstance(methods.get("get"), dict):
+            continue
+        op = methods["get"]
+        op_sec = op.get("security")
+        is_unauth = (op_sec == []) if op_sec is not None else global_unauth
+        full_path = (base_prefix + raw_route) if base_prefix and not raw_route.startswith(base_prefix + "/") else raw_route
+        if not is_unauth or action_named(full_path) or not SAFE_PATH.fullmatch(full_path) or "/../" in full_path + "/":
+            continue
+        unauth_urls.append(f"https://{authority}{full_path}")
+        if len(unauth_urls) >= 15:
+            break
+
+    extracted = {}
+    if in_scope_hosts:
+        extracted["hostnames"] = sorted(in_scope_hosts)[:25]
+    if internal_servers:
+        extracted["internal_servers"] = sorted(internal_servers)[:20]
+    if unauth_urls:
+        extracted["url_references"] = sorted(set(unauth_urls))[:15]
+        extracted["unauthenticated_get_routes"] = len(extracted["url_references"])
+    return extracted
 SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 
 # Published Cloudflare and Fastly edge ranges. Other CDNs are recognized through InternetDB tags and ASNs.
@@ -166,10 +257,23 @@ def exposures(network, host):
         found.append(disclosed)
     for path, (severity, signature) in EXPOSURE_PATHS.items():
         network.scope.require_address(host, address)
-        exchange = network.request(host, address, "GET", path)
+        method = "HEAD" if path in HEAD_ONLY_EXPOSURES else "GET"
+        exchange = network.request(host, address, method, path)
         status, headers, body = exchange
         content_type = header(headers, "content-type").split(";")[0].strip().lower()[:80]
         checked.append({"path": path, "status": status})
+        if method == "HEAD":
+            length_hdr = header(headers, "content-length").strip()
+            size = int(length_hdr) if length_hdr.isdigit() else 0
+            binary_dump = ("octet-stream" in content_type or "gzip" in content_type or "x-tar" in content_type)
+            matched = (status == 200 and not (200 <= baseline[0] < 300) and binary_dump and size >= 65536)
+            if not matched:
+                continue
+            facts = {"host": host, "address": str(address), "path": path, "url": f"https://{host}{path}",
+                     "http_status": status, "method": "HEAD", "content_type": content_type,
+                     "content_length": size, "signature_matched": True, "severity": severity}
+            found.append(observation(host, exchange, facts))
+            continue
         if body and status not in (404, 410) and status < 500 and soft_404(baseline, status, content_type, len(body)):
             checked[-1]["catch_all_page"] = True  # same answer as the random path: nothing here
         if status in (404, 410) or status >= 500 or not body or soft_404(baseline, status, content_type, len(body)):
@@ -183,10 +287,12 @@ def exposures(network, host):
         facts = {"host": host, "address": str(address), "path": path, "url": f"https://{host}{path}",
                  "http_status": status, "content_type": content_type, "content_length": len(body),
                  "signature_matched": matched, "severity": severity if matched else "info"}
-        if path == "/.env" and matched:
+        if path in ENV_PATHS and matched:
             facts["variables"] = sorted(set(re.findall(r"(?m)^([A-Z][A-Z0-9_]{1,63})=", text)))[:50]
         elif path not in SENSITIVE:
             facts["preview"] = snippet(text)
+        if path in OPENAPI_PATHS and matched:
+            facts.update(openapi_facts(network, host, text))
         web_posture.annotate(facts, status, headers, body)
         found.append(observation(host, exchange, facts))
     summary = {"host": host, "address": str(address), "baseline_status": baseline[0], "baseline": page,

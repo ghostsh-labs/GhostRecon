@@ -79,14 +79,17 @@ func TestSweeperLifecycle(t *testing.T) {
 func TestAskValidatesBeforeRunningPython(t *testing.T) {
 	b := Bridge{Python: "python-not-used", Root: t.TempDir()}
 	for _, question := range []string{"", "   ", strings.Repeat("x", intake.MaxAskQuestion+1)} {
-		if _, err := b.Ask(context.Background(), "legacy", question, 0); !errors.Is(err, intake.ErrInvalid) {
+		if _, err := b.Ask(context.Background(), "legacy", question, 0, ""); !errors.Is(err, intake.ErrInvalid) {
 			t.Errorf("question of %d chars: %v", len(question), err)
 		}
 	}
-	if _, err := b.Ask(context.Background(), "Bad Slug", "why?", 0); !errors.Is(err, intake.ErrInvalid) {
+	if _, err := b.Ask(context.Background(), "Bad Slug", "why?", 0, ""); !errors.Is(err, intake.ErrInvalid) {
 		t.Errorf("invalid slug: %v", err)
 	}
-	if _, err := b.Ask(context.Background(), "legacy", "why?", -1); !errors.Is(err, intake.ErrInvalid) {
+	if _, err := b.Ask(context.Background(), "legacy", "why?", -1, ""); !errors.Is(err, intake.ErrInvalid) {
 		t.Errorf("negative invocation: %v", err)
+	}
+	if _, err := b.Ask(context.Background(), "legacy", "why?", 0, "bogus-engine"); !errors.Is(err, intake.ErrInvalid) {
+		t.Errorf("invalid engine: %v", err)
 	}
 }

@@ -512,6 +512,14 @@ label { display: grid; gap: 4px; font-size: 12px; color: var(--secondary); }
 .finding-triage > summary { cursor: pointer; padding: 3px 0; color: var(--secondary); font-size: 11px; }
 .finding-triage form { margin-top: 6px; gap: 8px; }
 .finding-triage form label { display: flex; align-items: center; }
+.finding-source { margin-top: 4px; color: var(--secondary); font: 11px/1.5 var(--mono); word-break: break-all; }
+.finding-flag { margin-top: 4px; font: 11px/1.5 var(--mono); color: var(--ink); }
+.finding-flag[data-noise="true"] { color: var(--sev-low); }
+.finding-reveal > summary { cursor: pointer; padding: 3px 0; color: var(--secondary); font-size: 11px; }
+.reveal-body { margin-top: 6px; display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px; }
+.reveal-value { flex: 1 1 100%; min-width: 0; font: 12px/1.4 var(--mono); color: var(--ink);
+  background: var(--inset, #0b0d12); border: 1px solid var(--line); border-radius: 4px; padding: 6px 8px; resize: vertical; }
+.reveal-context { flex: 1 1 100%; margin-top: 2px; color: var(--secondary); font: 11px/1.5 var(--mono); word-break: break-all; }
 .surface { border-top: 1px solid var(--line); padding-top: 8px; min-width: 0; }
 .surface h4 { margin: 0 0 6px; color: var(--secondary); font: 650 11px/1.4 var(--mono); letter-spacing: .04em; text-transform: uppercase; }
 .surface h4:not(:first-child) { margin-top: 12px; }

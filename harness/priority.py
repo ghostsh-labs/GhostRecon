@@ -60,6 +60,8 @@ def tier(finding, artifact):
     if category == "leaked_credential":
         if artifact.get("classification") == "public_client_key" or artifact.get("secret_type") == "credential_assignment":
             return "low"
+        if artifact.get("severity") == "critical":
+            return "critical"
         return "high"
     if category == "exposed_service":
         severity = facts_of(artifact).get("severity")

@@ -8,7 +8,7 @@ from urllib.parse import urljoin, urlsplit
 from xml.etree import ElementTree
 
 from .. import web_posture
-from ..orgs import github_orgs
+from ..orgs import github_orgs, huggingface_orgs
 from ..pivots import certificate_pivots, mmh3_favicon_hash
 from ..recon import clean_facts, http_technologies, observation
 from ..scope import domain, endpoint, ip
@@ -23,7 +23,27 @@ SAFE_TARGET = re.compile(r"/[A-Za-z0-9_./~%-]{0,240}(?:\?[A-Za-z0-9_.~%=&/-]{0,2
 JS_ASSET = re.compile(r"\.m?js($|\?)")
 # Absolute https endpoints embedded in a bundle (API bases, callback URLs).
 JS_URL = re.compile(r"https://[A-Za-z0-9.-]{1,253}(?:/[A-Za-z0-9_./~%-]{0,240})?")
-MAX_SCRIPTS = 10
+MAX_SCRIPTS = 20
+MAX_CROSS_SCRIPTS = 5
+INLINE_SCRIPT_CAP = 256_000
+# Next.js, Vite, Nuxt and Webpack chunk references embedded inside inline hydration/manifest scripts.
+INLINE_CHUNK = re.compile(
+    r"""["']((?:/_next/static/(?:chunks|development)/|/assets/|/build/|/static/js/)[A-Za-z0-9_./~%-]{1,200}\.m?js"""
+    r"""(?:\?[A-Za-z0-9_.~%=&/-]{1,120})?)["']"""
+)
+BOILERPLATE_CHUNK = re.compile(r"(?i)(?:^|[/_.-])(?:polyfills?|vendors?|framework|webpack(?:-runtime)?|turbopack)[0-9a-f_.-]*\.m?js")
+SCOPED_NPM_PACKAGE = re.compile(r"(?:^|/|\\)node_modules/(?:\.pnpm/[^/]+/node_modules/)?(@[a-z0-9-~][a-z0-9-._~]*/[a-z0-9-~][a-z0-9-._~]*)(?:/|\\)")
+PUBLIC_NPM_SCOPES = {
+    "@angular", "@apollo", "@astro", "@auth0", "@aws-amplify", "@aws-crypto", "@aws-sdk", "@azure", "@babel",
+    "@capacitor", "@clerk", "@cloudflare", "@codemirror", "@d3", "@datadog", "@dnd-kit", "@emotion", "@esbuild",
+    "@firebase", "@floating-ui", "@fortawesome", "@google-cloud", "@graphql", "@graphql-input", "@graphql-typed-document-node",
+    "@headlessui", "@heroicons", "@hookform", "@ionic", "@lit", "@mapbox", "@microsoft", "@mui", "@nestjs",
+    "@newrelic", "@next", "@nuxt", "@octokit", "@open-wc", "@opentelemetry", "@playwright", "@polymer", "@popperjs",
+    "@prisma", "@radix-ui", "@react", "@react-aria", "@react-native", "@react-navigation", "@react-spring",
+    "@react-three", "@reduxjs", "@remix-run", "@rollup", "@sentry", "@shopify", "@socket.io", "@stencil", "@stripe",
+    "@stylistic", "@supabase", "@sveltejs", "@swc", "@tailwindcss", "@tanstack", "@testing-library", "@trpc",
+    "@turf", "@types", "@typescript-eslint", "@vercel", "@visx", "@vitejs", "@vue", "@vueuse", "@workos", "@zod",
+}
 # robots.txt Disallow lines are the site naming areas it keeps out of search engines. Every concrete one is a
 # lead worth one GET; sitemap entries are ordinary content pages, so only the INTEREST ones are kept there.
 MAX_DISALLOWED = 20
@@ -86,17 +106,39 @@ class Title(HTMLParser):
 
 
 class ScriptSources(HTMLParser):
-    """Collect every <script src="..."> reference from a page."""
+    """Collect external script references, modulepreload links, and inline script bodies from a page."""
 
     def __init__(self):
         super().__init__()
         self.sources = []
+        self.inline = []
+        self._in_inline = False
+        self._inline_bytes = 0
 
     def handle_starttag(self, tag, attrs):
+        pairs = dict(attrs)
         if tag == "script":
-            for key, value in attrs:
-                if key == "src" and value and len(self.sources) < 200:
-                    self.sources.append(value)
+            src = pairs.get("src")
+            if src and len(self.sources) < 200:
+                self.sources.append(src)
+            elif not src and self._inline_bytes < INLINE_SCRIPT_CAP:
+                self._in_inline = True
+        elif tag == "link":
+            rel = {token.lower() for token in (pairs.get("rel") or "").split()}
+            href = pairs.get("href")
+            as_attr = (pairs.get("as") or "").strip().lower()
+            if href and len(self.sources) < 200 and ("modulepreload" in rel or ("preload" in rel and as_attr == "script")):
+                self.sources.append(href)
+
+    def handle_endtag(self, tag):
+        if tag == "script":
+            self._in_inline = False
+
+    def handle_data(self, data):
+        if self._in_inline and data and self._inline_bytes < INLINE_SCRIPT_CAP:
+            chunk = data[:INLINE_SCRIPT_CAP - self._inline_bytes]
+            self.inline.append(chunk)
+            self._inline_bytes += len(chunk)
 
 
 def metadata_values(path, text):
@@ -158,17 +200,28 @@ def references(network, host, path, body):
     return sorted(names)[:100], sorted(urls)[:100]
 
 
-def script_targets(network, host, address, body):
-    """Script URLs worth scanning: same-origin .js paths to fetch, plus in-scope
-    cross-origin bundle hosts to flag as leads (never fetched from inside this probe)."""
+def _script_priority(path):
+    return 1 if BOILERPLATE_CHUNK.search(urlsplit(path).path) else 0
+
+
+def script_plan(network, host, body):
+    """Discover same-origin JS chunks (including modulepreload and dynamic Next.js/Vite manifest chunks),
+    in-scope cross-origin JS bundle URLs, in-scope bundle hostnames, and inline hydration script text."""
     origin = f"https://[{host}]" if ":" in host else f"https://{host}"
     parser = ScriptSources()
     try:
         parser.feed(body.decode("utf-8", errors="replace"))
     except Exception:
-        return [], []
-    paths, names, seen = [], set(), set()
-    for value in parser.sources:
+        return [], [], [], ""
+    inline_text = "\n".join(parser.inline)
+    candidates = list(parser.sources)
+    if inline_text:
+        for chunk in INLINE_CHUNK.findall(inline_text):
+            if len(candidates) >= 250:
+                break
+            candidates.append(chunk)
+    paths, names, cross, seen, seen_cross = [], set(), [], set(), set()
+    for value in candidates:
         if not value or any(ord(char) < 32 for char in value) or "\\" in value:
             continue
         try:
@@ -180,16 +233,29 @@ def script_targets(network, host, address, body):
         if (url.scheme != "https" or url.username is not None or url.password is not None
                 or port not in (None, 443) or not network.scope.includes(name) or network.scope.excluded(name)):
             continue
+        target = url.path + (f"?{url.query}" if url.query else "")
+        valid_js = JS_ASSET.search(url.path) and SAFE_TARGET.fullmatch(target) and not url.fragment
         if name != host:
             names.add(name)
+            if valid_js and (name, target) not in seen_cross:
+                seen_cross.add((name, target))
+                cross.append((name, target))
             continue
-        target = url.path + (f"?{url.query}" if url.query else "")
-        if not JS_ASSET.search(url.path) or not SAFE_TARGET.fullmatch(target) or url.fragment:
+        if not valid_js:
             continue
         if target not in seen:
             seen.add(target)
             paths.append(target)
-    return paths[:MAX_SCRIPTS], sorted(names)[:100]
+    paths.sort(key=_script_priority)
+    cross.sort(key=lambda pair: _script_priority(pair[1]))
+    return paths[:MAX_SCRIPTS], sorted(names)[:100], cross[:MAX_CROSS_SCRIPTS], inline_text
+
+
+def script_targets(network, host, address, body):
+    """Script URLs worth scanning: same-origin .js paths to fetch, plus in-scope
+    cross-origin bundle hosts to flag as leads."""
+    paths, names, _, _ = script_plan(network, host, body)
+    return paths, names
 
 
 def javascript_references(network, host, text):
@@ -263,6 +329,17 @@ def source_map_files(body):
     return [value for value in data["sources"] if isinstance(value, str)]
 
 
+def scoped_packages(sources):
+    """Custom @scope/pkg npm names referenced in a source map (candidates for unclaimed dependency confusion checks)."""
+    found = set()
+    for value in sources:
+        for pkg in SCOPED_NPM_PACKAGE.findall(value):
+            scope_name = pkg.split("/", 1)[0].lower()
+            if scope_name not in PUBLIC_NPM_SCOPES:
+                found.add(pkg.lower())
+    return sorted(found)[:20]
+
+
 def source_sample(sources):
     """First-party source paths, without bundler prefixes or third-party packages."""
     sample = set()
@@ -306,7 +383,7 @@ def collect(network, host):
     if not address.is_global:
         raise ValueError("Probe requires a public destination IP")
     yield tls_observation(network, host, address)
-    script_paths = []
+    script_paths, cross_scripts = [], []
     for path in ("/", *METADATA, "/favicon.ico"):
         network.scope.require_address(host, address)
         exchange = network.request(host, address, "GET", path)
@@ -325,7 +402,16 @@ def collect(network, host):
                 linked = github_orgs(text)
                 if linked:
                     facts["github_orgs"] = linked
-                script_paths, script_hosts = script_targets(network, host, address, body)
+                hf_linked = huggingface_orgs(text)
+                if hf_linked:
+                    facts["huggingface_orgs"] = hf_linked
+                script_paths, script_hosts, cross_scripts, inline_text = script_plan(network, host, body)
+                if inline_text:
+                    inline_hosts, inline_urls = javascript_references(network, host, inline_text)
+                    inline_urls = sorted(set(inline_urls) | set(api_routes(host, inline_text)))[:100]
+                    script_hosts = sorted(set(script_hosts) | set(inline_hosts))[:100]
+                    if inline_urls:
+                        facts["url_references"] = inline_urls
                 if script_hosts:
                     facts["hostnames"] = sorted(set(facts.get("hostnames", [])) | set(script_hosts))[:100]
         elif path == "/favicon.ico":
@@ -387,6 +473,9 @@ def collect(network, host):
             names, urls = javascript_references(network, host, text)
             urls = sorted(set(urls) | set(api_routes(host, text)))[:100]
             facts.update({"source_files": len(sources), "source_sample": source_sample(sources)})
+            custom_pkgs = scoped_packages(sources)
+            if custom_pkgs:
+                facts["scoped_packages"] = custom_pkgs
             if names:
                 facts["hostnames"] = names
             if urls:
@@ -395,6 +484,37 @@ def collect(network, host):
                                            f"scripts ({len(sources)} files) is readable by anyone.")
         # The map embeds the original source (sourcesContent): scan it for typed secrets like a bundle.
         yield observation(host, exchange, facts, code=True)
+    # Also scan in-scope cross-origin asset bundles (e.g., static.example.org/app.js) with full CNAME/IP scope checks.
+    cross_addresses = {}
+    for script_host, path in cross_scripts:
+        try:
+            if script_host not in cross_addresses:
+                network.require_active(script_host)
+                resolved = network.address(script_host)
+                if not resolved.is_global:
+                    continue
+                network.scope.require_address(script_host, resolved)
+                cross_addresses[script_host] = resolved
+            script_address = cross_addresses[script_host]
+            network.scope.require_address(script_host, script_address)
+            exchange = network.request(script_host, script_address, "GET", path)
+        except ValueError:
+            continue
+        status, headers, body = exchange
+        content_type = next((value for key, value in headers if key.lower() == "content-type"), "")
+        media = content_type.split(";")[0].strip().lower()
+        is_code = JS_ASSET.search(urlsplit(path).path) is not None or "javascript" in media or "ecmascript" in media
+        text = body.decode("utf-8", errors="replace")
+        names, urls = javascript_references(network, script_host, text)
+        facts = {"host": script_host, "referenced_from": host, "address": str(script_address),
+                 "http_status": status, "script_path": path, "content_type": media[:100]}
+        if 200 <= status < 300 and is_code:
+            urls = sorted(set(urls) | set(api_routes(host, text)) | set(api_routes(script_host, text)))[:100]
+        if names:
+            facts["hostnames"] = names
+        if urls:
+            facts["url_references"] = urls
+        yield observation(script_host, exchange, facts, code=is_code)
 
 
 def exposure_references(facts):

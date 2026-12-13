@@ -21,7 +21,7 @@ const testHost = "127.0.0.1:8787"
 
 type caseFixture struct {
 	fixture
-	ask     func(slug, question string, invocation int64) (json.RawMessage, error)
+	ask     func(slug, question string, invocation int64, engine string) (json.RawMessage, error)
 	asked   []string
 	askedMu sync.Mutex
 }
@@ -39,14 +39,17 @@ func (f *caseFixture) RunCase(context.Context, string, intake.Run) (json.RawMess
 func (f *caseFixture) TriageCase(context.Context, string, string, string, bool) (json.RawMessage, error) {
 	return json.RawMessage(`{}`), nil
 }
+func (f *caseFixture) RevealCase(context.Context, string, string) (json.RawMessage, error) {
+	return json.RawMessage(`{}`), nil
+}
 func (f *caseFixture) SaveLayout(context.Context, string, []byte) (json.RawMessage, error) {
 	return json.RawMessage(`{}`), nil
 }
-func (f *caseFixture) Ask(_ context.Context, slug, question string, invocation int64) (json.RawMessage, error) {
+func (f *caseFixture) Ask(_ context.Context, slug, question string, invocation int64, engine string) (json.RawMessage, error) {
 	f.askedMu.Lock()
 	f.asked = append(f.asked, slug+":"+question)
 	f.askedMu.Unlock()
-	return f.ask(slug, question, invocation)
+	return f.ask(slug, question, invocation, engine)
 }
 
 func (f *caseFixture) ShowScope(_ context.Context, slug string) (json.RawMessage, error) {
@@ -265,22 +268,22 @@ func TestActivityStreamDeliversNewRowsAfterLastEventID(t *testing.T) {
 func TestAskRouteValidatesAndAllowsOneQuestionPerCase(t *testing.T) {
 	release := make(chan struct{})
 	entered := make(chan struct{}, 1)
-	backend := &caseFixture{ask: func(slug, question string, invocation int64) (json.RawMessage, error) {
+	backend := &caseFixture{ask: func(slug, question string, invocation int64, engine string) (json.RawMessage, error) {
 		if question == "slow" {
 			entered <- struct{}{}
 			<-release
 		}
-		return json.RawMessage(`{"answer":"From invocation 3.","cited":[3]}`), nil
+		return json.RawMessage(`{"answer":"From invocation 3.","cited":[3],"engine":"` + engine + `"}`), nil
 	}}
 	handler, _ := dashboard(t, backend, &sweepFixture{})
 	for _, body := range []string{`{"question":"  "}`, `{"question":"` + strings.Repeat("x", intake.MaxAskQuestion+1) + `"}`,
-		`{"question":"q","invocation":-1}`} {
+		`{"question":"q","invocation":-1}`, `{"question":"q","engine":"unknown"}`} {
 		if code := call(t, handler, "POST", "/api/cases/legacy/ask", body).Code; code != http.StatusBadRequest {
 			t.Errorf("ask %.30s returned %d", body, code)
 		}
 	}
-	response := call(t, handler, "POST", "/api/cases/legacy/ask", `{"question":"why ct first?","invocation":3}`)
-	if response.Code != 200 || !strings.Contains(response.Body.String(), "From invocation 3") {
+	response := call(t, handler, "POST", "/api/cases/legacy/ask", `{"question":"why ct first?","invocation":3,"engine":"gemini-api"}`)
+	if response.Code != 200 || !strings.Contains(response.Body.String(), "From invocation 3") || !strings.Contains(response.Body.String(), "gemini-api") {
 		t.Fatalf("ask returned %d %s", response.Code, response.Body)
 	}
 	done := make(chan int)
@@ -314,5 +317,74 @@ func TestScopeRoutesValidateEdits(t *testing.T) {
 	if code := call(t, handler, "POST", "/api/cases/client-a/scope", `{"action":"add","rules":["a.test"]}`,
 		"http://evil.test").Code; code != http.StatusForbidden {
 		t.Fatalf("cross-origin scope edit returned %d", code)
+	}
+}
+
+type watchFixture struct {
+	mu      sync.Mutex
+	started []intake.Watch
+	stopped []string
+	running bool
+	err     error
+}
+
+func (w *watchFixture) Start(_ string, req intake.Watch) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.err != nil {
+		return w.err
+	}
+	w.started = append(w.started, req)
+	w.running = true
+	return nil
+}
+
+func (w *watchFixture) Stop(_ context.Context, slug string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.stopped = append(w.stopped, slug)
+	w.running = false
+	return nil
+}
+
+func (w *watchFixture) Running(string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.running
+}
+
+func TestWatchAndAlertsRoutes(t *testing.T) {
+	state := t.TempDir()
+	index, err := db.Open(filepath.Join(state, "index.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { index.Close() })
+	watches := &watchFixture{}
+	options := Options{StateDir: state, CasesDir: filepath.Join(state, "cases"), Sweeps: &sweepFixture{}, Watches: watches}
+	handler := NewDashboard(&caseFixture{}, testHost, index, options)
+
+	if err := os.WriteFile(filepath.Join(state, "alerts.jsonl"),
+		[]byte(`{"type":"new_subdomain","target":"a.example.test"}`+"\n"+`{"type":"leaked_credential","repo":"acme/web"}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	resp := call(t, handler, "GET", "/api/cases/legacy/alerts", "")
+	if resp.Code != 200 || !strings.Contains(resp.Body.String(), "leaked_credential") {
+		t.Fatalf("alerts returned %d %s", resp.Code, resp.Body)
+	}
+	startBody := `{"domain":"example.test","org":"acme-corp","mode":"passive","interval":60,"auto_sweep":true,"webhook_url":"https://hooks.slack.com/services/T1/B2/abc"}`
+	if code := call(t, handler, "POST", "/api/cases/legacy/watch", startBody).Code; code != http.StatusAccepted {
+		t.Fatalf("watch start returned %d", code)
+	}
+	if len(watches.started) != 1 || watches.started[0].Domain != "example.test" || !watches.started[0].AutoSweep {
+		t.Fatalf("watch got %+v", watches.started)
+	}
+	for _, bad := range []string{`{}`, `{"domain":"example.test","interval":5}`, `{"domain":"example.test","webhook_url":"http://insecure.test"}`} {
+		if code := call(t, handler, "POST", "/api/cases/legacy/watch", bad).Code; code != http.StatusBadRequest {
+			t.Errorf("bad watch %s returned %d", bad, code)
+		}
+	}
+	if code := call(t, handler, "POST", "/api/cases/legacy/watch/stop", `{}`).Code; code != http.StatusAccepted || watches.stopped[0] != "legacy" {
+		t.Fatalf("watch stop returned %d %v", code, watches.stopped)
 	}
 }

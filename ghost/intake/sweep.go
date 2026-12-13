@@ -21,6 +21,7 @@ type Sweep struct {
 	Seed      string `json:"seed"`
 	Kind      string `json:"kind"`
 	Mode      string `json:"mode"`
+	Engine    string `json:"engine"`
 	Rounds    int    `json:"rounds"`
 	ToolCalls int    `json:"tool_calls"`
 	Analyze   bool   `json:"analyze"`
@@ -63,6 +64,14 @@ func (s Sweep) Args() ([]string, error) {
 	}
 	args := []string{"auto", "--seed=" + seed, "--kind=" + kind, "--mode=" + mode,
 		"--max-rounds=" + strconv.Itoa(rounds), "--max-tool-calls=" + strconv.Itoa(calls), "--quiet"}
+	if s.Engine != "" {
+		switch s.Engine {
+		case "claude", "codex", "anthropic-api", "gemini-api", "openai-api", "ollama":
+			args = append(args, "--engine="+s.Engine)
+		default:
+			return nil, ErrInvalid
+		}
+	}
 	if !s.Analyze {
 		args = append(args, "--no-analyze")
 	}

@@ -94,6 +94,16 @@ func (b Bridge) TriageCase(ctx context.Context, slug, id, status string, escalat
 	return b.caseCall(ctx, slug, nil, args...)
 }
 
+// RevealCase returns one retained credential value from the case's local vault, keyed by the finding's
+// secret_value_hash. The value is plaintext; the endpoint that calls this is same-origin and loopback-only.
+func (b Bridge) RevealCase(ctx context.Context, slug, hash string) (json.RawMessage, error) {
+	if !artifactID.MatchString(hash) {
+		return nil, intake.ErrInvalid
+	}
+	b.Scope = ""
+	return b.caseCall(ctx, slug, nil, "reveal", "--hash", hash)
+}
+
 func (b Bridge) CaseIndex(ctx context.Context) (json.RawMessage, error) {
 	return b.call(ctx, "case-index")
 }
@@ -139,8 +149,8 @@ func (b Bridge) EditScope(ctx context.Context, slug string, edit intake.ScopeEdi
 }
 
 // Ask sends a read-only question about a case's recorded sweep transcripts to the engine.
-// invocation > 0 limits the context to that one transcript.
-func (b Bridge) Ask(ctx context.Context, slug, question string, invocation int64) (json.RawMessage, error) {
+// invocation > 0 limits the context to that one transcript. engine selects a reasoning engine when non-empty.
+func (b Bridge) Ask(ctx context.Context, slug, question string, invocation int64, engine string) (json.RawMessage, error) {
 	question = strings.TrimSpace(question)
 	if question == "" || len([]rune(question)) > intake.MaxAskQuestion || invocation < 0 {
 		return nil, intake.ErrInvalid
@@ -149,7 +159,13 @@ func (b Bridge) Ask(ctx context.Context, slug, question string, invocation int64
 	if invocation > 0 {
 		args = append(args, fmt.Sprintf("--invocation=%d", invocation))
 	}
-	// The engine CLI authenticates from the operator's profile (HOME, APPDATA), so it inherits the environment.
+	if engine != "" {
+		if !slices.Contains([]string{"claude", "codex", "anthropic-api", "gemini-api", "openai-api", "ollama"}, engine) {
+			return nil, intake.ErrInvalid
+		}
+		args = append(args, "--engine="+engine)
+	}
+	// The engine CLI/API authenticates from the operator's profile or API env keys, so it inherits the environment.
 	return b.execute(ctx, slug, nil, AskTimeout, true, args...)
 }
 
@@ -181,7 +197,9 @@ func restrictedEnv() []string {
 	for _, entry := range os.Environ() {
 		name := strings.ToUpper(strings.SplitN(entry, "=", 2)[0])
 		if slices.Contains([]string{"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "SYSTEMDRIVE", "LANG",
-			"SSL_CERT_FILE", "SSL_CERT_DIR"}, name) {
+			"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "SSL_CERT_FILE", "SSL_CERT_DIR",
+			"GHOSTRECON_VAULT_KEY", "GITHUB_TOKEN", "URLSCAN_API_KEY", "NVD_API_KEY",
+			"OTX_API_KEY", "CERTSPOTTER_API_KEY", "CENSYS_API_ID", "CENSYS_API_SECRET"}, name) {
 			env = append(env, entry)
 		}
 	}
@@ -190,7 +208,10 @@ func restrictedEnv() []string {
 
 func (b Bridge) caseCall(ctx context.Context, slug string, payload []byte, args ...string) (json.RawMessage, error) {
 	timeout := CommandTimeout
-	if len(args) > 0 && args[0] == "run" {
+	if len(args) > 0 && slices.Contains([]string{
+		"run", "probe", "exposures", "urlscan", "dns-records", "takeover", "cloud-recon",
+		"github-events", "github-search", "huggingface", "packages", "vulns",
+	}, args[0]) {
 		timeout = RunTimeout
 	}
 	return b.execute(ctx, slug, payload, timeout, false, args...)

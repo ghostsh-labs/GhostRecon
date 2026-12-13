@@ -19,16 +19,24 @@ import (
 	"ghostrecon/intake"
 )
 
-// Options enables the recon sweep, activity stream and transcript routes.
+// Options enables the recon sweep, continuous watch, activity stream and transcript routes.
 type Options struct {
 	StateDir string // single-workspace directory (holds state/sweep.sqlite)
 	CasesDir string // case catalog (holds cases/<slug>/sweep.sqlite)
 	Sweeps   SweepControl
+	Watches  WatchControl
 }
 
 // SweepControl starts and stops background sweeps (agent.Sweeper implements it).
 type SweepControl interface {
 	Start(slug string, request intake.Sweep) error
+	Stop(ctx context.Context, slug string) error
+	Running(slug string) bool
+}
+
+// WatchControl starts and stops background continuous leak watchers (agent.Watcher implements it).
+type WatchControl interface {
+	Start(slug string, request intake.Watch) error
 	Stop(ctx context.Context, slug string) error
 	Running(slug string) bool
 }
@@ -94,11 +102,39 @@ type invocationRow struct {
 	ReplyBytes   int    `json:"reply_bytes"`
 }
 
-func (o Options) sweepPath(slug string) string {
+func (o Options) caseDir(slug string) string {
 	if slug == "legacy" {
-		return filepath.Join(o.StateDir, "sweep.sqlite")
+		return o.StateDir
 	}
-	return filepath.Join(o.CasesDir, slug, "sweep.sqlite")
+	return filepath.Join(o.CasesDir, slug)
+}
+
+func (o Options) sweepPath(slug string) string {
+	return filepath.Join(o.caseDir(slug), "sweep.sqlite")
+}
+
+func readWatchState(dir string) json.RawMessage {
+	raw, err := os.ReadFile(filepath.Join(dir, "watch_state.json"))
+	if err != nil || !json.Valid(raw) {
+		return nil
+	}
+	return json.RawMessage(raw)
+}
+
+func readAlertsTail(dir string, limit int) []json.RawMessage {
+	raw, err := os.ReadFile(filepath.Join(dir, "alerts.jsonl"))
+	if err != nil {
+		return []json.RawMessage{}
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	alerts := make([]json.RawMessage, 0, min(len(lines), limit))
+	for i := len(lines) - 1; i >= 0 && len(alerts) < limit; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line != "" && json.Valid([]byte(line)) {
+			alerts = append(alerts, json.RawMessage(line))
+		}
+	}
+	return alerts
 }
 
 // openSweep opens a case's sweep store read-only; the Python sweep is its only writer.
@@ -397,6 +433,7 @@ func (routes *caseRoutes) registerSweeps(mux *http.ServeMux, host string) {
 		var input struct {
 			Question   string `json:"question"`
 			Invocation int64  `json:"invocation"`
+			Engine     string `json:"engine"`
 		}
 		if !decode(w, r, &input, host) {
 			return
@@ -406,13 +443,87 @@ func (routes *caseRoutes) registerSweeps(mux *http.ServeMux, host string) {
 			http.Error(w, fmt.Sprintf("Enter a question of up to %d characters.", intake.MaxAskQuestion), http.StatusBadRequest)
 			return
 		}
+		if input.Engine != "" {
+			switch input.Engine {
+			case "claude", "codex", "anthropic-api", "gemini-api", "openai-api", "ollama":
+			default:
+				reply(w, nil, intake.ErrInvalid)
+				return
+			}
+		}
 		if !guard.acquire(slug) {
 			http.Error(w, "A question about this case is already being answered.", http.StatusTooManyRequests)
 			return
 		}
 		defer guard.release(slug)
-		result, err := routes.backend.Ask(r.Context(), slug, question, input.Invocation)
+		result, err := routes.backend.Ask(r.Context(), slug, question, input.Invocation, input.Engine)
 		reply(w, result, err)
+	})
+	mux.HandleFunc("GET /api/cases/{slug}/watch", func(w http.ResponseWriter, r *http.Request) {
+		slug, ok := caseOf(w, r, r.PathValue("slug"))
+		if !ok {
+			return
+		}
+		dir := options.caseDir(slug)
+		running := options.Watches != nil && options.Watches.Running(slug)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"active": running,
+			"state":  readWatchState(dir),
+			"alerts": readAlertsTail(dir, 50),
+		})
+	})
+	mux.HandleFunc("POST /api/cases/{slug}/watch", func(w http.ResponseWriter, r *http.Request) {
+		slug, ok := caseOf(w, r, r.PathValue("slug"))
+		if !ok {
+			return
+		}
+		var request intake.Watch
+		if !decode(w, r, &request, host) {
+			return
+		}
+		if _, err := request.Args(); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		if options.Watches == nil {
+			http.Error(w, "Continuous watch is not enabled on this dashboard.", http.StatusServiceUnavailable)
+			return
+		}
+		if err := options.Watches.Start(slug, request); err != nil {
+			if errors.Is(err, intake.ErrWatchRunning) {
+				http.Error(w, "A continuous watcher is already running in this case.", http.StatusConflict)
+				return
+			}
+			reply(w, nil, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]bool{"started": true})
+	})
+	mux.HandleFunc("POST /api/cases/{slug}/watch/stop", func(w http.ResponseWriter, r *http.Request) {
+		slug, ok := caseOf(w, r, r.PathValue("slug"))
+		if !ok {
+			return
+		}
+		var empty struct{}
+		if !decode(w, r, &empty, host) {
+			return
+		}
+		if options.Watches == nil {
+			http.Error(w, "Continuous watch is not enabled on this dashboard.", http.StatusServiceUnavailable)
+			return
+		}
+		if err := options.Watches.Stop(r.Context(), slug); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]bool{"stop_requested": true})
+	})
+	mux.HandleFunc("GET /api/cases/{slug}/alerts", func(w http.ResponseWriter, r *http.Request) {
+		slug, ok := caseOf(w, r, r.PathValue("slug"))
+		if !ok {
+			return
+		}
+		writeJSON(w, http.StatusOK, readAlertsTail(options.caseDir(slug), 100))
 	})
 	mux.HandleFunc("GET /api/cases/{slug}/scope", func(w http.ResponseWriter, r *http.Request) {
 		slug, ok := caseOf(w, r, r.PathValue("slug"))

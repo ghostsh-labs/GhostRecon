@@ -99,16 +99,35 @@ The planner follows the leads up with seven fixed-behavior collectors (also usab
 
 | Tier | Tools |
 | --- | --- |
-| Passive (always) | ct, archive, tenant, pdns (needs OTX_API_KEY), ioc, scan-github, github-pivot, takeover, netblocks, dns-records, vulns (NVD; NVD_API_KEY optional), dnsx / dnsx-all (built-in resolver if not installed), plus installed subfinder, amass, theHarvester, gau, dnstwist, cloud_enum, trufflehog |
+| Passive (always) | ct, archive, urlscan (`URLSCAN_API_KEY` optional), tenant, pdns (needs `OTX_API_KEY`), ioc, scan-github, github-pivot, github-events (`GITHUB_TOKEN` optional), github-search (`GITHUB_TOKEN` optional for code fragments), huggingface, packages (npm dependency-confusion & org inventory), takeover, netblocks, dns-records, vulns (NVD; `NVD_API_KEY` optional), dnsx / dnsx-all (built-in resolver if not installed), plus installed subfinder, amass, theHarvester, gau, dnstwist, cloud_enum, trufflehog |
 | Active (`--mode active`, in-scope targets only) | httpx / httpx-all (ProjectDiscovery), probe / probe-all, nmap (`-sT -sV`, top 1000 ports), verify, exposures, origin |
 
-The sweep stops when the planner has no new valid step, at **--max-rounds** (default 10, maximum 40), at **--max-tool-calls** (alias **--max-requests**; default 50, maximum 500), after 5 consecutive rounds that discover no new assets or exposures (re-recording known hosts does not count), or on **auto --stop** / the dashboard's **Stop** button. In-flight tools finish first. Only one sweep runs per case. The engine is `claude -p` (no tools, read-only), or Codex with **--engine codex**. nuclei, ffuf, katana, auth replay and anything that fuzzes, brute-forces, exploits or validates credentials are deliberately not available.
+The sweep stops when the planner has no new valid step, at **--max-rounds** (default 10, maximum 40), at **--max-tool-calls** (alias **--max-requests**; default 50, maximum 500), after 5 consecutive rounds that discover no new assets or exposures (re-recording known hosts does not count), or on **auto --stop** / the dashboard's **Stop** button. In-flight tools finish first. Only one sweep runs per case. Supported reasoning engines (**--engine**) are `claude` (Claude CLI, 24 KiB prompt ceiling), `codex` (Codex CLI, 24 KiB), and direct zero-dependency API engines with a 96 KiB context budget: `gemini-api` (`GEMINI_API_KEY` or `GOOGLE_API_KEY`), `anthropic-api` (`ANTHROPIC_API_KEY`), `openai-api` (`OPENAI_API_KEY`), and loopback-guarded `ollama` (`GHOSTRECON_LLM_URL`, default `http://127.0.0.1:11434/api/chat`), with `GHOSTRECON_MODEL` selecting a custom model identifier. nuclei, ffuf, katana, auth replay and anything that fuzzes, brute-forces, exploits or validates credentials are deliberately not available.
 
 Every sweep writes **sweep.sqlite** in the case directory (**state/sweep.sqlite** for the single workspace). It holds the run row and heartbeat, the activity stream, every tool dispatch, and a transcript of each planner, analyst, reviewer and Ask engine call, with credentials masked. **ask** answers questions from those transcripts only. It is read-only and cannot steer a sweep. A store created by an older version is upgraded in place the first time it is opened, keeping every transcript.
 
 **review** puts exposures the analyst confirmed before the reviewer existed through the same two checks: the served-response excerpt check in code, then the reviewer. It only touches analyst-confirmed findings that nobody has reviewed; an operator's own triage is never changed. One it turns down goes back to unverified with the reason attached, so it shows under "to check". A failed engine call changes nothing.
 
 In the dashboard, **Autonomous recon sweep** starts a sweep for the selected case (**Run N rounds** or **Run until stop**, the 40-round and 500-call maximum) and streams its activity live. Click an evidence row to select it on the canvas. **Reasoning transcripts** lists the engine calls; click one to read its masked input and reply in the inspector, or ask about it.
+
+## First-to-know continuous monitoring & off-domain leak recon
+
+~~~powershell
+python .\ghostrecon.py watch --case acme --domain acme.com --org acme-corp --auto-sweep --interval 60 --max-cycles 0
+Get-Content .\certstream.jsonl | python .\ghostrecon.py watch --case acme --domain acme.com --brand acme --ct-stdin
+python .\ghostrecon.py watch --case acme --stop
+python .\ghostrecon.py github-events --case acme --org acme-corp
+python .\ghostrecon.py github-search --case acme --domain acme.com
+python .\ghostrecon.py huggingface --case acme --org acme-ai
+python .\ghostrecon.py urlscan --case acme --target acme.com
+python .\ghostrecon.py packages --case acme --root acme.com
+python .\ghostrecon.py reveal --case acme --hash SECRET_VALUE_HASH
+~~~
+
+- **watch** maintains atomic cursors in **watch_state.json** (Cert Spotter `after` issuance cursor, GitHub conditional `ETag`s, seen commit SHAs, known subdomains, and JS bundle SHA-256 digests) and appends structured alerts to **alerts.jsonl**. With **--auto-sweep**, newly issued subdomains immediately trigger passive `dnsx` and `takeover` checks (plus active `probe` and `exposures` when `--mode active` and covered by `scope.json`).
+- **github-events** inspects recent public `PushEvent` commit diffs—including force-pushed overwritten `before` SHAs where developers attempt to scrub accidentally committed keys—and `PublicEvent` repositories switched from private to public.
+- **huggingface**, **github-search**, **urlscan** and **packages** extend passive recon off-domain across public AI Spaces/models/datasets, employee/third-party GitHub code fragments, historical URLScan captures, and unclaimed `@scope/pkg` npm dependencies discovered inside served `.map` source maps.
+- **reveal** (and the loopback dashboard's deliberate **Reveal credential value** drawer) reads a detected credential's plaintext value and surrounding context window from the local per-case **vault.json** (visitor `Set-Cookie` values are excluded; **planner.json**, transcripts, briefs and IOC/STIX exports remain masked).
 
 ## Evidence intake
 

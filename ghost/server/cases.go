@@ -29,8 +29,9 @@ type CaseBackend interface {
 	SnapshotCase(context.Context, string) (json.RawMessage, error)
 	RunCase(context.Context, string, intake.Run) (json.RawMessage, error)
 	TriageCase(context.Context, string, string, string, bool) (json.RawMessage, error)
+	RevealCase(context.Context, string, string) (json.RawMessage, error)
 	SaveLayout(context.Context, string, []byte) (json.RawMessage, error)
-	Ask(context.Context, string, string, int64) (json.RawMessage, error)
+	Ask(context.Context, string, string, int64, string) (json.RawMessage, error)
 	ShowScope(context.Context, string) (json.RawMessage, error)
 	EditScope(context.Context, string, intake.ScopeEdit) (json.RawMessage, error)
 }

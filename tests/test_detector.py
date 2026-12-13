@@ -74,6 +74,10 @@ def test_rows_carry_hash_and_classification_but_never_the_raw_value():
     key = "9873f8ff0353402b9fdb876ad10000b9"
     page = f'ipLookupUrl:"https://api.ipgeolocation.io/ipgeo?apiKey={key}"'
     (row,) = project_credentials([("credential_assignment", key, {})], "site", "site", context=page)
+    # The raw value rides only on the transient _reveal key (stripped at record() into the local vault); the
+    # masked projection that reaches the graph never carries it.
+    reveal = row.pop("_reveal")
+    assert reveal["value"] == key and key in reveal["context"]
     assert row["secret_value_hash"] == value_hash(key) and key not in json.dumps(row)
     assert row["classification"] == "public_client_key" and row["severity"] == "low"
     assert row["masked_preview"] == "9873********b9"
@@ -110,3 +114,57 @@ def test_one_page_repeating_a_secret_yields_one_finding(tmp_path):
         result = ghostrecon.observe(db, edge, platform, {}, sha256, rows)
         db.save()
     assert len(result["findings"]) == 1
+
+
+def test_2026_ai_baas_webhook_and_bundled_env_secrets_in_code_mode():
+    openai_key = "sk-proj-" + "A9b8C7d6E5f4G3h2I1j0K9l8M7n6O5p4"
+    anthropic_key = "sk-ant-api03-" + "Z1y2X3w4V5u6T7s8R9q0P1o2N3m4L5k6"
+    hf_token = "hf_" + "Q1w2E3r4T5y6U7i8O9p0A1s2D3f4G5h6J7"
+    supabase_pat = "sbp_" + "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+    slack_hook = ("https://hooks.slack.com/" + "services/" + "T12345678/" + "B87654321/"
+                  + "AbCdEfGhIjKlMnOpQrStUvWx")
+    sas_url = ("https://acmeprod.blob.core.windows.net/backups/db.bak?sv=2024-05-04&sp=r&"
+               + "sig=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789%3D")
+    custom_env = "Xq9mP4vL8nK2wR7tY5jB3cF6hN1zD8sA"
+
+    bundle = (
+        f'const a="{openai_key}",b="{anthropic_key}",c="{hf_token}",d="{supabase_pat}";'
+        f'const hook="{slack_hook}",sas="{sas_url}";'
+        f'const env={{"NEXT_PUBLIC_INTERNAL_API_SECRET":"{custom_env}","apiKey":"ignored_minifier_var"}};'
+    )
+    hits = dict((value, kind) for kind, value in detect(bundle, code=True))
+    assert hits[openai_key] == "ai_api_key"
+    assert hits[anthropic_key] == "ai_api_key"
+    assert hits[hf_token] == "ai_api_key"
+    assert hits[supabase_pat] == "cloud_baas_token"
+    assert hits[slack_hook] == "webhook_url"
+    assert hits[sas_url] == "azure_sas_url"
+    assert hits[custom_env] == "bundled_env_secret"
+    assert "ignored_minifier_var" not in hits
+
+
+def test_jwt_claim_decoding_separates_supabase_anon_from_service_role():
+    import base64
+    from harness import priority
+
+    def make_jwt(payload):
+        hdr = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').decode().rstrip("=")
+        body = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+        return f"{hdr}.{body}.signatureValue123456"
+
+    anon = make_jwt({"iss": "supabase", "ref": "abcdefghijklm", "role": "anon", "exp": 1999999999})
+    service = make_jwt({"iss": "supabase", "ref": "abcdefghijklm", "role": "service_role", "exp": 1999999999})
+
+    (anon_row,) = project_credentials([("jwt", anon, {})], "site", "site")
+    (svc_row,) = project_credentials([("jwt", service, {})], "site", "site")
+    anon_row.pop("_reveal", None)
+    svc_row.pop("_reveal", None)
+
+    assert anon_row["classification"] == "public_client_key" and anon_row["severity"] == "low"
+    assert anon_row["jwt_claims"]["role"] == "anon"
+    assert svc_row["classification"] == "private_credential" and svc_row["severity"] == "critical"
+    assert svc_row["jwt_claims"]["role"] == "service_role"
+    assert priority.tier({"status": "unverified", "category": "leaked_credential"},
+                         {**anon_row, "confidence": "confirmed"}) == "low"
+    assert priority.tier({"status": "unverified", "category": "leaked_credential"},
+                         {**svc_row, "confidence": "confirmed"}) == "critical"

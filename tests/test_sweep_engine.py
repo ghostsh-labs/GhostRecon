@@ -441,6 +441,7 @@ def test_passive_planner_payload_lists_only_usable_tools(case):
     payload = planner.planner_payloads()[0]
     names = {tool["name"] for tool in payload["tools"]}
     assert names == {"ct", "archive", "tenant", "ioc", "scan-github", "dnsx", "dnsx_all", "github_pivot",
+                     "github_events", "urlscan", "huggingface", "github_search", "packages", "cloud_recon",
                      "takeover", "netblocks", "dns_records", "vulns"}
     assert payload["unavailable_tools"]["nmap"] == "active tools need --mode active"
     assert payload["unavailable_tools"]["pdns"] == "set OTX_API_KEY"
@@ -887,3 +888,39 @@ def test_review_command_rechecks_exposures_the_analyst_confirmed_earlier(case, m
     # Nothing is reviewed twice.
     assert ghostrecon.main(["--state-dir", str(case), "review"]) == 0
     assert json.loads(capsys.readouterr().out)["reviewed"] == 0 and len(seen) == 1
+
+
+def test_analyzer_paginates_large_batch_rounds_and_prioritizes_served_evidence(case):
+    def batch_execute(argv):
+        ids = []
+        with lock(case):
+            db = Investigation(case)
+            edge = ghostrecon.pivot(db, "domain", "example.test", "probe", "active")
+            # 25 error/404 pages recorded first, followed by 5 high-signal 200 responses beyond ANALYZE_SAMPLE (20).
+            for index in range(25):
+                facts = {"host": f"err{index}.example.test", "http_status": 404}
+                sha = hashlib.sha256(f"err-{index}".encode()).hexdigest()
+                ids.append(ghostrecon.observe(db, edge, "fixture", facts, sha)["artifact"])
+            for index in range(5):
+                facts = {"host": f"live{index}.example.test", "http_status": 200, "title": f"Portal {index}"}
+                sha = hashlib.sha256(f"live-{index}".encode()).hexdigest()
+                ids.append(ghostrecon.observe(db, edge, "fixture", facts, sha)["artifact"])
+            db.save()
+        return {"artifacts": ids, "findings": []}
+
+    analyzed_ids = []
+
+    def analysis(payload):
+        batch = [row["artifact"] for row in payload["artifacts"]]
+        analyzed_ids.append(batch)
+        return {"observations": [], "exposures": []}
+
+    planner = Planner([[{"tool": "ct", "target": "example.test"}], []], analysis=analysis)
+    result = sweep_engine.run_sweep(config(case, analyze=True), execute=batch_execute,
+                                    describe=ghostrecon.describe_error, invoke=planner)
+    assert result["state"] == "completed"
+    assert len(analyzed_ids) == 2  # 20 + 10 across 2 chunks instead of dropping items 21..30
+    assert sum(len(chunk) for chunk in analyzed_ids) == 30
+    db = Investigation(case)
+    first_chunk_statuses = [db.planner["artifacts"][uid]["facts"]["http_status"] for uid in analyzed_ids[0]]
+    assert first_chunk_statuses[:5] == [200, 200, 200, 200, 200]

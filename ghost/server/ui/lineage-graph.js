@@ -88,6 +88,7 @@ export function findingTier(finding, artifact) {
       return "high";
     case "leaked_credential":
       if (artifact?.classification === "public_client_key" || artifact?.secret_type === "credential_assignment") return "low";
+      if (artifact?.severity === "critical") return "critical";
       return "high";
     case "exposed_service": {
       const severity = factsOf(artifact).severity;

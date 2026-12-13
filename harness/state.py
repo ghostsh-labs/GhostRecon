@@ -8,6 +8,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
+from . import vault
 from .secrets import digest
 
 
@@ -77,17 +78,38 @@ def lock(directory):
 
 class Investigation:
     def __init__(self, directory, *, named=False):
+        self.directory = directory
         self.planner_path = directory / "planner.json"
         self.findings_path = directory / ("exposures.json" if named else "findings.json")
         self.changed = False
         self.run_id = None
+        self.vault_updates = {}
         self.planner = load(self.planner_path, PLANNER)
         self.findings = load(self.findings_path, FINDINGS)
 
     def snapshot(self):
         return {"planner": self.planner, "findings": self.findings["findings"]}
 
+    def remember_secret(self, secret_hash, reveal):
+        """Buffer a plaintext credential reveal for the local case vault (never for visitor session cookies)."""
+        if (not secret_hash or not isinstance(reveal, dict) or not reveal.get("value")
+                or reveal.get("secret_type") == "session_cookie"):
+            return
+        timestamp = datetime.now(timezone.utc).isoformat()
+        existing = self.vault_updates.get(secret_hash)
+        if existing:
+            existing.update({key: value for key, value in reveal.items() if value or key not in existing})
+            existing["last_seen"] = timestamp
+        else:
+            self.vault_updates[secret_hash] = {**reveal, "first_seen": timestamp, "last_seen": timestamp}
+
     def record(self, collection, row):
+        # The real value for the operator's reveal travels on a transient key. Strip it before the artifact's
+        # content-addressed id is computed and before it is stored, so identity and planner.json stay masked; the
+        # value is buffered and flushed to the local case vault on save().
+        reveal = row.pop("_reveal", None) if isinstance(row, dict) else None
+        if reveal and isinstance(row, dict) and row.get("secret_value_hash"):
+            self.remember_secret(row["secret_value_hash"], reveal)
         uid = digest(encoded(row))
         if collection != "artifacts":
             self.planner[collection][uid] = row
@@ -133,4 +155,7 @@ class Investigation:
         # Publish evidence first so a failed second replace cannot leave dangling findings.
         save(self.planner_path, self.planner)
         save(self.findings_path, self.findings)
+        if self.vault_updates:
+            vault.merge(self.directory, self.vault_updates)
+            self.vault_updates = {}
         self.changed = True

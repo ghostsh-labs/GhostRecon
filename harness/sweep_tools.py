@@ -62,6 +62,18 @@ class SweepTool:
             return ["run", "--source", "bgp", "--kind", "asn", "--seed", target]
         if name == "github_pivot":
             return ["github-pivot", "--org", target, *(["--root", root_domain] if root_domain else [])]
+        if name == "github_events":
+            return ["github-events", "--org", target]
+        if name == "urlscan":
+            return ["urlscan", "--target", target]
+        if name == "huggingface":
+            return ["huggingface", "--org", target]
+        if name == "github_search":
+            return ["github-search", "--domain", target]
+        if name == "packages":
+            return ["packages", "--root", target]
+        if name == "cloud_recon":
+            return ["cloud-recon", "--target", target]
         mode = ["--mode", "active"] if self.tier == "active" else []
         return ["collect", *mode, "--tool", name, "--target", target]
 
@@ -110,6 +122,18 @@ TOOLS = {tool.name: tool for tool in (
               "certificate or favicon from probe first."),
     SweepTool("github_pivot", "passive", ("github_org",), "Inventory an organization's public repositories, then "
               "scan up to 5 with trufflehog if installed."),
+    SweepTool("github_events", "passive", ("github_org",), "Scan an organization's recent public GitHub pushes, "
+              "force-pushed overwritten commits and newly public repositories for leaked secrets (built-in, no binary needed)."),
+    SweepTool("urlscan", "passive", ("domain",), "Passive URLScan.io index search: historical subdomains, IPs, "
+              "server banners and archived API/config URLs without contacting the target."),
+    SweepTool("huggingface", "passive", ("github_org",), "Public models, datasets and Spaces of a HuggingFace "
+              "organization/author linked from evidence, checked for leaked .env/key files and tokens."),
+    SweepTool("github_search", "passive", ("domain",), "Search public GitHub repositories (and code fragments when "
+              "GITHUB_TOKEN is set) mentioning the root domain to find employee and third-party leaks."),
+    SweepTool("packages", "passive", ("domain",), "Check custom @scope/pkg npm names from source maps for unclaimed "
+              "dependency-confusion risk, inventory public npm packages and scan published .tgz tarballs for secrets."),
+    SweepTool("cloud_recon", "passive", ("domain",), "Built-in multi-cloud S3, GCS, Azure Blob, Firebase Realtime DB, "
+              "Entra federation and certificate sibling-domain scanner (no external binary required)."),
     SweepTool("takeover", "passive", ("domain",), "Check a host's CNAME chain for a dangling pointer to an "
               "unclaimed third-party service (subdomain takeover). Pure DNS; never contacts the host or service."),
     SweepTool("dns_records", "passive", ("domain",), "The domain's MX, TXT (SPF, service verification tokens), NS "
