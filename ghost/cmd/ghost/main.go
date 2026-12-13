@@ -39,8 +39,21 @@ func catalogDir(bridge agent.Bridge, stateDir string) string {
 	return filepath.Join(stateDir, "cases")
 }
 
+func defaultRoot() string {
+	if _, err := os.Stat("ghostrecon.py"); err == nil {
+		return "."
+	}
+	if exe, err := os.Executable(); err == nil {
+		dir := filepath.Dir(exe)
+		if _, err := os.Stat(filepath.Join(dir, "ghostrecon.py")); err == nil {
+			return dir
+		}
+	}
+	return ".."
+}
+
 func main() {
-	root := flag.String("root", "..", "GhostRecon repository root")
+	root := flag.String("root", defaultRoot(), "GhostRecon repository root")
 	// Debian and Kali ship only python3; a bare "python" makes every dashboard call fail.
 	defaultPython := "python3"
 	if runtime.GOOS == "windows" {

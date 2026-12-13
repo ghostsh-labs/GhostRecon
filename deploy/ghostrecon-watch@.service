@@ -1,0 +1,31 @@
+# Continuous per-case leak watcher template unit.
+# Create ~/.config/ghostrecon/watch-<case-slug>.env with:
+#   WATCH_DOMAIN=example.org
+#   WATCH_ORG=example-org
+#   WATCH_MODE=passive
+#   WATCH_INTERVAL=60
+#   WATCH_AUTO_SWEEP=1
+# Then enable:
+#   systemctl --user enable --now ghostrecon-watch@<case-slug>
+
+[Unit]
+Description=GhostRecon Continuous Leak Watch (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/GhostRecon
+Environment=PATH=%h/.local/bin:%h/.npm-global/bin:%h/go/bin:/usr/local/bin:/usr/bin:/bin
+Environment=GHOSTRECON_PYTHON=python3
+EnvironmentFile=-%h/.config/ghostrecon/env
+EnvironmentFile=%h/.config/ghostrecon/watch-%i.env
+ExecStart=/bin/sh -ec 'set -- "${GHOSTRECON_PYTHON:-python3}" "%h/GhostRecon/ghostrecon.py" watch --case "%i" --mode "${WATCH_MODE:-passive}" --interval "${WATCH_INTERVAL:-60}" --max-cycles 0; [ -n "${WATCH_DOMAIN:-}" ] && set -- "$@" --domain "$WATCH_DOMAIN"; [ -n "${WATCH_ORG:-}" ] && set -- "$@" --org "$WATCH_ORG"; [ "${WATCH_AUTO_SWEEP:-0}" = "1" ] && set -- "$@" --auto-sweep; exec "$@"'
+ExecStop=/bin/sh -c '"${GHOSTRECON_PYTHON:-python3}" "%h/GhostRecon/ghostrecon.py" watch --case "%i" --stop || true'
+Restart=on-failure
+RestartSec=15
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

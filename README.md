@@ -17,7 +17,7 @@ go run ./cmd/ghost
 
 Open http://127.0.0.1:8787/. Python 3.9+ and Go 1.25+ are required. Isolate cases with Python's global **--state-dir** or Go's **-state-dir**. Each case needs its own **scope.json** for collection. Override it with **--scope** or **-scope**.
 
-On Kali, run the launcher from the repository root. It builds the dashboard when the executable is missing or its Go sources, migrations, or embedded UI assets have changed.
+On Kali (including a headless no-GUI Kali VM), run the setup and launcher scripts from the repository root. See [deploy/HEADLESS_KALI.md](deploy/HEADLESS_KALI.md) for the full headless VM + `systemd --user` + Windows SSH tunnel runbook (`./scripts/kali-setup.sh --systemd` on Kali, `.\scripts\connect-kali.ps1 -KaliHost <vm-ip>` on Windows). The launcher builds the dashboard automatically when the executable is missing or its Go sources, migrations, or embedded UI assets have changed.
 
 ~~~sh
 ./scripts/kali-start.sh

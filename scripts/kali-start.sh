@@ -3,7 +3,15 @@ set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 cd "$root"
-export PATH="$HOME/.local/bin:$PATH"
+export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/go/bin:$PATH"
+
+env_file="${XDG_CONFIG_HOME:-$HOME/.config}/ghostrecon/env"
+if [ -f "$env_file" ]; then
+    set -a
+    # shellcheck disable=SC1090
+    . "$env_file"
+    set +a
+fi
 
 binary="$root/ghostrecon-ui"
 port=${GHOSTRECON_PORT:-8788}
