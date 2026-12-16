@@ -68,6 +68,8 @@ QUESTIONS = {
        for tool in ("dnsx", "httpx", "probe")},
     "verify": "What does the published URL return, and is it behind a login?",
     "exposures": "Which well-known configuration and metadata paths does this host expose?",
+    "cors": "Does this host reflect untrusted Origin headers with credentials enabled?",
+    "graphql": "Does this host expose public GraphQL schema introspection?",
     "origin": "Is the server behind the CDN reachable directly?",
     "github-pivot": "What does the organization publish on GitHub, and do the repositories contain secrets?",
     "takeover": "Does this host's CNAME point to an unclaimed third-party service (subdomain takeover)?",
@@ -88,6 +90,8 @@ def register_parser():
     parser.add_argument("--scope", type=Path)
     parser.add_argument("--cases-dir", type=Path)
     parser.add_argument("--case", dest="case_slug")
+    parser.add_argument("--allow-loopback", action="store_true",
+                        help="opt-in: permit active recon against loopback targets explicitly listed in scope.json (local demo/lab use only)")
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("run", "ingest-secrets", "ingest-intel", "infer"):
         command = commands.add_parser(name, allow_abbrev=False)
@@ -166,6 +170,20 @@ def register_parser():
     paths = commands.add_parser("exposures", allow_abbrev=False, help="check fixed config/metadata paths (active)")
     paths.add_argument("--target", required=True)
     paths.add_argument("--mode", choices=("passive", "active"), default="passive")
+    cors_cmd = commands.add_parser("cors", allow_abbrev=False,
+                                   help="read-only CORS check for credentialed untrusted-Origin reflection (active)")
+    cors_cmd.add_argument("--target", required=True)
+    cors_cmd.add_argument("--mode", choices=("passive", "active"), default="passive")
+    gql_cmd = commands.add_parser("graphql", allow_abbrev=False,
+                                  help="read-only GraphQL schema introspection check on standard paths (active)")
+    gql_cmd.add_argument("--target", required=True)
+    gql_cmd.add_argument("--mode", choices=("passive", "active"), default="passive")
+    fr_cmd = commands.add_parser("finding-report", allow_abbrev=False,
+                                 help="render a standalone proof-first Markdown report for one finding")
+    fr_cmd.add_argument("finding")
+    ex_cmd = commands.add_parser("exchanges", allow_abbrev=False,
+                                 help="list recent masked HTTP receipts recorded for this case")
+    ex_cmd.add_argument("--limit", type=int, default=100)
     origin = commands.add_parser("origin", allow_abbrev=False,
                                  help="find a CDN-fronted host's origin; active mode confirms candidates by TLS")
     origin.add_argument("--target", required=True)
@@ -350,8 +368,11 @@ def rate_limit(directory, *, jitter=False):
 
     def before_request(host=None):
         bucket = (host or "__default__").lower()
-        interval = FAST_PROVIDERS.get(bucket, 1.0)
-        extra = random.uniform(0.05, 0.25) if jitter and bucket not in FAST_PROVIDERS else 0.0
+        if os.getenv("GHOSTRECON_ALLOW_LOOPBACK") == "1" and bucket in {"127.0.0.1", "localhost", "::1"}:
+            interval, extra = 0.025, 0.0
+        else:
+            interval = FAST_PROVIDERS.get(bucket, 1.0)
+            extra = random.uniform(0.05, 0.25) if jitter and bucket not in FAST_PROVIDERS else 0.0
         with RATE_LOCK:
             now = time.monotonic()
             ready_at = max(now, RATE_BUCKETS.get((scope_key, bucket), 0.0))
@@ -533,7 +554,7 @@ def run(args, db, directory):
 
 
 BATCH_COMMANDS = {"dnsx-all": "dnsx", "httpx-all": "httpx", "probe-all": "probe"}
-FOLLOWUP_COMMANDS = {"verify", "exposures", "origin", "github-pivot", "takeover", "dns-records", "vulns",
+FOLLOWUP_COMMANDS = {"verify", "exposures", "cors", "graphql", "origin", "github-pivot", "takeover", "dns-records", "vulns",
                      "github-events", "urlscan", "huggingface", "github-search", "packages", "cloud-recon"}
 VENDOR_ORGS = orgs.VENDOR_ORGS
 
@@ -572,6 +593,10 @@ def run_followup(args, catalog, slug, named, directory, scope_path):
         return run_verify(args, catalog, slug, named, directory, scope)
     if args.command == "exposures":
         return run_exposures(args, catalog, slug, named, directory, scope)
+    if args.command == "cors":
+        return run_cors(args, catalog, slug, named, directory, scope)
+    if args.command == "graphql":
+        return run_graphql(args, catalog, slug, named, directory, scope)
     if args.command == "origin":
         return run_origin(args, catalog, slug, named, directory, scope)
     if args.command == "takeover":
@@ -903,13 +928,26 @@ def run_takeover(args, catalog, slug, named, directory, scope):
     return record_case(catalog, slug, named, directory, write)
 
 
+def _exchange_recorder(directory):
+    from harness.sweep_store import SweepStore
+
+    def record(**fields):
+        store = SweepStore(directory)
+        try:
+            store.record_exchange(**fields)
+        finally:
+            store.close()
+
+    return record
+
+
 def run_verify(args, catalog, slug, named, directory, scope):
     if args.mode != "active":
         raise ValueError("verify contacts the target: pass --mode active")
     host, _, url = followup.parse_url(args.url)
     if scrub(url) != url:
         raise ValueError("Expected a URL without credentials")
-    network = Network(scope, "active", rate_limit(directory, jitter=True))
+    network = Network(scope, "active", rate_limit(directory, jitter=True), on_exchange=_exchange_recorder(directory))
     facts, sha256, rows, platform = followup.verify(network, url)
 
     def write(db):
@@ -921,11 +959,47 @@ def run_verify(args, catalog, slug, named, directory, scope):
     return record_case(catalog, slug, named, directory, write)
 
 
+def run_cors(args, catalog, slug, named, directory, scope):
+    if args.mode != "active":
+        raise ValueError("cors contacts the target: pass --mode active")
+    host = endpoint(args.target)
+    network = Network(scope, "active", rate_limit(directory, jitter=True), on_exchange=_exchange_recorder(directory))
+    facts, sha256, rows, platform = followup.cors_check(network, host)
+
+    def write(db):
+        edge = pivot(db, "ip" if batch.is_ip(host) else "domain", host, "cors", "active")
+        recorded = observe(db, edge, platform, facts, sha256, rows)
+        findings = list(recorded["findings"])
+        if facts.get("disclosure"):
+            findings.append(db.finding(recorded["artifact"], "exposed_service"))
+        return {**recorded, "findings": list(dict.fromkeys(findings)), "facts": facts}
+
+    return record_case(catalog, slug, named, directory, write)
+
+
+def run_graphql(args, catalog, slug, named, directory, scope):
+    if args.mode != "active":
+        raise ValueError("graphql contacts the target: pass --mode active")
+    host = endpoint(args.target)
+    network = Network(scope, "active", rate_limit(directory, jitter=True), on_exchange=_exchange_recorder(directory))
+    facts, sha256, rows, platform = followup.graphql_check(network, host)
+
+    def write(db):
+        edge = pivot(db, "ip" if batch.is_ip(host) else "domain", host, "graphql", "active")
+        recorded = observe(db, edge, platform, facts, sha256, rows)
+        findings = list(recorded["findings"])
+        if facts.get("disclosure"):
+            findings.append(db.finding(recorded["artifact"], "exposed_service"))
+        return {**recorded, "findings": list(dict.fromkeys(findings)), "facts": facts}
+
+    return record_case(catalog, slug, named, directory, write)
+
+
 def run_exposures(args, catalog, slug, named, directory, scope):
     if args.mode != "active":
         raise ValueError("exposures contacts the target: pass --mode active")
     host = endpoint(args.target)
-    network = Network(scope, "active", rate_limit(directory, jitter=True))
+    network = Network(scope, "active", rate_limit(directory, jitter=True), on_exchange=_exchange_recorder(directory))
     found, summary = followup.exposures(network, host)
 
     def write(db):
@@ -1015,7 +1089,7 @@ def run_origin(args, catalog, slug, named, directory, scope):
     chosen = sorted(usable)[:followup.MAX_CANDIDATES]
     handshakes = []
     if args.mode == "active" and (fingerprints["certificate_sha256"] or fingerprints["tls_spki_sha256"]):
-        active = Network(scope, "active", rate_limit(directory, jitter=True))
+        active = Network(scope, "active", rate_limit(directory, jitter=True), on_exchange=_exchange_recorder(directory))
         for candidate in chosen:
             try:
                 facts, sha256 = followup.confirm_origin(active, host, candidate, fingerprints)
@@ -1149,7 +1223,8 @@ def run_batch(args, catalog, slug, named, directory, scope_path):
     if not hosts:
         return {"tool": args.command, "checked": 0, "skipped_already_checked": skipped, "artifacts": [],
                 "findings": [], "message": f"No unchecked hosts for {tool}; pass --force to re-check."}
-    network = Network(scope, expected, rate_limit(directory, jitter=tool != "dnsx"))
+    network = Network(scope, expected, rate_limit(directory, jitter=tool != "dnsx"),
+                      on_exchange=_exchange_recorder(directory) if expected == "active" else None)
     executable = None if args.builtin or tool == "probe" else kali_runner.locate(tool)
     if tool == "dnsx":
         outcomes, runner = batch.run_dnsx(hosts, scope, network, describe_error, executable)
@@ -1211,7 +1286,8 @@ def probe_host(args, db, directory):
     else:
         kind = "ip"
     edge = pivot(db, kind, host, "probe", "active")
-    network = Network(scope, args.mode, rate_limit(directory, jitter=True))
+    network = Network(scope, args.mode, rate_limit(directory, jitter=True),
+                      on_exchange=_exchange_recorder(directory) if args.mode == "active" else None)
     result = {"artifacts": [], "findings": []}
     for facts, sha256, rows, platform in active_probe.collect(network, host):
         recorded = observe(db, edge, platform, facts, sha256, rows)
@@ -1616,12 +1692,32 @@ def dispatch(args):
     return result
 
 
-READ_ONLY = {"status", "workspace", "diff", "export-iocs", "report", "plan", "reveal"}
+READ_ONLY = {"status", "workspace", "diff", "export-iocs", "report", "plan", "reveal", "finding-report", "exchanges"}
 
 
 def execute_read(args, db, catalog, slug, named, directory):
     if args.command == "diff":
         return run_delta.describe(db, overlaps.for_case(catalog, slug) if named else [])
+    if args.command == "finding-report":
+        if not re.fullmatch(r"[a-f0-9]{64}", args.finding or ""):
+            raise ValueError("Expected a 64-character finding ID")
+        from harness.sweep_store import SweepStore
+
+        store = SweepStore(directory)
+        try:
+            ex = store.exchanges(limit=200)
+        finally:
+            store.close()
+        return {"finding": args.finding, "markdown": brief.finding_report(
+            db, args.finding, case_name=slug if named else "legacy", exchanges=ex)}
+    if args.command == "exchanges":
+        from harness.sweep_store import SweepStore
+
+        store = SweepStore(directory)
+        try:
+            return {"exchanges": store.exchanges(limit=args.limit)}
+        finally:
+            store.close()
     if args.command == "reveal":
         if not re.fullmatch(r"[a-f0-9]{64}", args.value_hash or ""):
             raise ValueError("Expected a 64-character secret_value_hash")
@@ -1703,6 +1799,8 @@ def describe_error(error):
 
 def main(argv=None):
     args = register_parser().parse_args(argv)
+    if getattr(args, "allow_loopback", False):
+        os.environ["GHOSTRECON_ALLOW_LOOPBACK"] = "1"
     if args.command == "kali-check":
         print(json.dumps(kali_wrappers.availability()))
         return 0

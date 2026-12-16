@@ -273,7 +273,7 @@ function reveal(hash, post, report) {
   return box;
 }
 
-function row(entry, show, post, refresh, report) {
+function row(entry, show, post, refresh, report, slug = "") {
   const {id, finding, artifact, level} = entry;
   const article = node("article");
   article.className = "finding-row";
@@ -327,7 +327,14 @@ function row(entry, show, post, refresh, report) {
   const locate = node("button", "Show on map");
   locate.type = "button";
   locate.onclick = () => show(id);
-  actions.append(locate, triage(id, finding, artifact, post, refresh, report));
+  const exportBtn = node("button", "Export .md");
+  exportBtn.type = "button";
+  exportBtn.title = "Download a standalone, credential-masked Markdown report for this finding";
+  exportBtn.onclick = () => {
+    const caseSlug = encodeURIComponent(slug || "legacy");
+    window.location.assign(`/api/cases/${caseSlug}/findings/${encodeURIComponent(id)}/report?download=1`);
+  };
+  actions.append(locate, exportBtn, triage(id, finding, artifact, post, refresh, report));
   // A retained credential can be revealed from the local vault; other categories have nothing to reveal.
   if (finding.category === "leaked_credential" && typeof artifact?.secret_value_hash === "string") {
     actions.append(reveal(artifact.secret_value_hash, post, report));
@@ -510,7 +517,7 @@ function markdown(caseName, found, assets, entries) {
   return lines.join("\n");
 }
 
-export function renderFindings(panel, state, post, refresh, report, show, caseName = "") {
+export function renderFindings(panel, state, post, refresh, report, show, caseName = "", slug = "") {
   const list = panel.querySelector("#findings");
   const {assets, entries} = collect(state);
   const found = counts(entries);
@@ -533,7 +540,7 @@ export function renderFindings(panel, state, post, refresh, report, show, caseNa
     section.addEventListener("toggle", () => sessionStorage.setItem(key, section.open ? "open" : "closed"));
     const summary = node("summary");
     summary.append(node("span", heading), node("span", String(rows.length)));
-    section.append(summary, ...rows.map(entry => row(entry, show, post, refresh, report)));
+    section.append(summary, ...rows.map(entry => row(entry, show, post, refresh, report, slug)));
     list.append(section);
   }
   surface(panel.querySelector("#surface"), state, assets, show);

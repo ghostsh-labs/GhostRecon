@@ -161,11 +161,27 @@ class PinnedHTTP(http.client.HTTPConnection):
         self.sock = socket.create_connection((str(self.address), 80), timeout=self.timeout)
 
 
+SENSITIVE_HEADERS = frozenset({"authorization", "cookie", "set-cookie", "x-api-key", "x-otx-api-key", "api-key", "apikey"})
+GRAPHQL_INTROSPECTION_BODY = (
+    b'{"query":"{ __schema { queryType { name } mutationType { name } types { name kind } } }"}'
+)
+
+
+def _format_masked_headers(pairs):
+    lines = []
+    for key, value in pairs:
+        low = str(key).lower()
+        val = "[redacted]" if low in SENSITIVE_HEADERS else scrub(str(value))[:200]
+        lines.append(f"{key}: {val}")
+    return "\n".join(lines)
+
+
 class Network:
-    def __init__(self, scope, mode, mark_request):
+    def __init__(self, scope, mode, mark_request, *, on_exchange=None):
         self.scope = scope
         self.mode = mode
         self.mark_request = mark_request
+        self.on_exchange = on_exchange
         self.chains = {}  # host -> intermediates fetched for it this run (empty: tried, nothing helped)
         self.completed = {}  # host -> issuer URLs that completed its chain
         self.issuers = {}  # issuer URL -> DER, or None when it could not be used
@@ -299,10 +315,24 @@ class Network:
                 return address
         raise ValueError("No independent public OSINT provider address")
 
-    def request(self, host, address, method, path, *, provider_credential=None, etag=None):
-        if method not in {"GET", "HEAD"}:
+    def request(self, host, address, method, path, *, provider_credential=None, etag=None,
+                origin=None, graphql_introspect=False):
+        if graphql_introspect:
+            if self.mode != "active" or method != "POST":
+                raise ValueError("GraphQL introspection POST is restricted to scoped active checks")
+            body_bytes = GRAPHQL_INTROSPECTION_BODY
+        elif method not in {"GET", "HEAD"}:
             raise ValueError("Only GET and HEAD are permitted")
+        else:
+            body_bytes = None
         headers = {"User-Agent": "GhostRecon/1", "Accept-Encoding": "identity"}
+        if origin is not None:
+            if self.mode != "active" or method != "GET" or not re.fullmatch(r"(?:null|https://[a-z0-9.-]{1,253})", origin):
+                raise ValueError("Origin header is restricted to active CORS verification GETs")
+            headers["Origin"] = origin
+        if graphql_introspect:
+            headers["Content-Type"] = "application/json"
+            headers["Accept"] = "application/json"
         if etag is not None:
             if self.mode != "passive" or method != "GET" or host != "api.github.com" or not re.fullmatch(
                     r'(?:W/)?"[A-Za-z0-9._-]{1,120}"', etag):
@@ -335,21 +365,50 @@ class Network:
             else:
                 raise ValueError("Credentials are restricted to fixed provider endpoints")
         self._throttle(host)
-        with self.connection(host, address) as connection:
-            # The reading budget starts once the connection is verified, so completing a chain never eats into it.
-            deadline = time.monotonic() + request_timeout(host)
-            connection.request(method, path, headers=headers)
-            with connection.getresponse() as response:
-                # A redirect is an observation. The client never follows its Location.
-                chunks = bytearray()
-                while time.monotonic() < deadline:
-                    chunk = response.read1(min(32768, MAX_BYTES + 1 - len(chunks)))
-                    if not chunk:
-                        return response.status, response.getheaders(), bytes(chunks)
-                    chunks.extend(chunk)
-                    if len(chunks) > MAX_BYTES:
-                        raise ValueError("Response exceeds GhostRecon's evidence limit")
-                raise ValueError("Evidence collection timed out")
+        url = f"https://{host}{path}"
+        req_hdr_text = _format_masked_headers(headers.items())
+        try:
+            with self.connection(host, address) as connection:
+                # The reading budget starts once the connection is verified, so completing a chain never eats into it.
+                deadline = time.monotonic() + request_timeout(host)
+                connection.request(method, path, body=body_bytes, headers=headers)
+                with connection.getresponse() as response:
+                    # A redirect is an observation. The client never follows its Location.
+                    chunks = bytearray()
+                    while time.monotonic() < deadline:
+                        chunk = response.read1(min(32768, MAX_BYTES + 1 - len(chunks)))
+                        if not chunk:
+                            status, resp_headers, body = response.status, response.getheaders(), bytes(chunks)
+                            self._emit_exchange(method=method, url=url, status=status, request_headers=req_hdr_text,
+                                                response_headers=_format_masked_headers(resp_headers), body=body)
+                            return status, resp_headers, body
+                        chunks.extend(chunk)
+                        if len(chunks) > MAX_BYTES:
+                            raise ValueError("Response exceeds GhostRecon's evidence limit")
+                    raise ValueError("Evidence collection timed out")
+        except Exception as err:
+            self._emit_exchange(method=method, url=url, status=0, error=str(err), request_headers=req_hdr_text)
+            raise
+
+    def _emit_exchange(self, *, method, url, status=0, error="", request_headers="", response_headers="", body=b""):
+        if not self.on_exchange or self.mode != "active":
+            return
+        try:
+            text = body.decode("utf-8", errors="replace") if body else ""
+            self.on_exchange(
+                method=method,
+                url=url,
+                status=status,
+                error=error,
+                request_headers=request_headers,
+                response_headers=response_headers,
+                body_preview=text[:2048],
+                body_truncated=len(text) > 2048,
+                response_bytes=len(body),
+                response_sha256=digest(body) if body else "",
+            )
+        except Exception:
+            pass
 
     def fetch(self, host, address, method, path, **options):
         """Request a fixed OSINT provider, retrying transient failures with backoff.

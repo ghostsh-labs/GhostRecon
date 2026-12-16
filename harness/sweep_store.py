@@ -154,3 +154,22 @@ class SweepStore:
     def invocation(self, invocation_id):
         found = self.rows("SELECT * FROM invocation_records WHERE id = ?", (invocation_id,))
         return found[0] if found else None
+
+    # HTTP Exchange Receipts -----------------------------------------------------------
+
+    def record_exchange(self, *, method, url, status=0, error="", request_headers="", response_headers="",
+                        body_preview="", body_truncated=False, response_bytes=0, response_sha256=""):
+        return self.write(
+            "INSERT INTO http_exchanges (at, method, url, status, error_text, request_headers, response_headers,"
+            " body_preview, body_truncated, response_bytes, response_sha256)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (now(), str(method)[:16], masked(url, 600), int(status), masked(error, 600),
+             masked(request_headers, 4000), masked(response_headers, 4000),
+             masked(body_preview, 2048), int(bool(body_truncated)), int(response_bytes), str(response_sha256)[:64]))
+
+    def exchanges(self, limit=100):
+        limit = max(1, min(int(limit), 500))
+        return self.rows("SELECT * FROM http_exchanges ORDER BY id DESC LIMIT ?", (limit,))
+
+    def fetched_urls(self):
+        return {row["url"] for row in self.rows("SELECT DISTINCT url FROM http_exchanges WHERE status > 0")}

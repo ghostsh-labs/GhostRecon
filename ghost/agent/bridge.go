@@ -194,6 +194,22 @@ func (b Bridge) TestEngine(ctx context.Context, engine, model string) (json.RawM
 	return b.execute(ctx, "", nil, AskTimeout, true, args...)
 }
 
+// FindingReport renders one standalone proof-first Markdown report for a finding in slug.
+func (b Bridge) FindingReport(ctx context.Context, slug, findingID string) (json.RawMessage, error) {
+	if !artifactID.MatchString(findingID) {
+		return nil, intake.ErrInvalid
+	}
+	return b.caseCall(ctx, slug, nil, "finding-report", findingID)
+}
+
+// Exchanges returns recent masked HTTP receipts recorded for slug.
+func (b Bridge) Exchanges(ctx context.Context, slug string, limit int) (json.RawMessage, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	return b.caseCall(ctx, slug, nil, "exchanges", fmt.Sprintf("--limit=%d", limit))
+}
+
 // Command returns the interpreter and arguments that run ghostrecon.py for a case. The
 // launcher wraps the script with -I so a planted module in the working directory never loads.
 func (b Bridge) Command(slug string, args ...string) (string, []string) {

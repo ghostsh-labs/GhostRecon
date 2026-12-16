@@ -408,7 +408,7 @@ def test_prompts_and_tool_registry_stay_recon_only():
     for forbidden in ("nuclei", "ffuf", "katana", "gitleaks"):
         assert forbidden not in sweep_tools.TOOLS
     assert {name for name, tool in sweep_tools.TOOLS.items() if tool.tier == "active"} == {
-        "httpx", "probe", "nmap", "httpx_all", "probe_all", "verify", "exposures", "origin"}
+        "httpx", "probe", "nmap", "httpx_all", "probe_all", "verify", "exposures", "cors", "graphql", "origin"}
     assert "leaked_credential" not in sweep_engine.EXPOSURE_CATEGORIES
     for text in (planner, sweep_engine.ANALYZER_SYSTEM):
         assert "bug-bounty" not in text.lower() and "proof of concept" not in text.lower()

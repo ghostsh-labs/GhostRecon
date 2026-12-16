@@ -8,7 +8,8 @@ GhostRecon combines a zero-dependency Python recon harness with an embedded Go l
 
 ## Highlights
 
-- **Autonomous Planner → Worker → Analyst → Skeptical Reviewer Loop:** Keeps finding and judging separate. Every proposed confirmation must cite a verbatim excerpt from a real served response, and an independent reviewer checks impact and preconditions before severity is computed in code.
+- **Autonomous Planner → Worker → Analyst → Skeptical Reviewer Loop:** Keeps finding and judging separate with **planner intent priority (`1–10`)** so high-signal leak and staging leads run first. Every proposed confirmation must cite a verbatim excerpt from a real served response, and an independent reviewer checks impact and preconditions before severity is computed in code.
+- **Structured HTTP Receipts & 1-Click Finding Reports:** Every active check logs a masked HTTP receipt (`http_exchanges` in `sweep.sqlite`), and every finding row includes an **Export .md** button to download a standalone proof-first Markdown write-up.
 - **Bring Your Own AI Engine (Configurable in the UI):**
   - **Terminal CLIs ($0 API billing):** Antigravity CLI (`agy`, with automatic fallback-model retry on safety/transient blocks), Claude Code CLI (`claude`), and OpenAI Codex CLI (`codex`).
   - **Direct APIs & Local LLMs:** Gemini API, Anthropic API, OpenAI API, and loopback-guarded Local Ollama (`ollama`) — configurable directly in the dashboard's **Engine & API setup** drawer with a 1-click **Test selected engine** button.
@@ -89,7 +90,7 @@ Every collector runs without a shell (`subprocess` fixed argv lists), enforces s
 | Tier | Built-in (Zero External Binaries) | Optional Kali / External Binaries |
 | --- | --- | --- |
 | **Passive** | `ct` (crt.sh + Cert Spotter), `archive` (Wayback), `urlscan`, `tenant` (Entra ID), `ioc` (InternetDB + RIPEstat), `netblocks` (BGP/RIPEstat), `dnsx` / `dnsx_all` (DoH), `dns_records` (MX/TXT/SPF/DMARC), `takeover`, `vulns` (NVD + CISA KEV), `scan-github`, `github_pivot`, `github_events`, `github_search`, `huggingface`, `packages` (npm `.tgz` + dependency confusion), `cloud_recon` (S3/GCS/Azure/Firebase/Entra), `pdns` (`OTX_API_KEY`) | `subfinder`, `amass` (auto-bypasses Kali's `sudo` wrapper), `harvester` (`theHarvester`), `gau` (`gau` v2 & Debian `getallurls` v1), `dnstwist`, `cloud_enum`, `trufflehog`, `gitleaks` |
-| **Active** *(scope-approved only)* | `probe` / `probe_all` (TLS + JS bundles + `.map` source maps + OpenAPI), `exposures` (15 fixed config/metadata paths + soft-404 suppression), `verify` (single GET/HEAD, no redirects, skips destructive route names), `origin` (CDN origin SNI check) | `httpx` / `httpx_all` (ProjectDiscovery), `nmap` (`-Pn -sT -sV`, top 1000 ports, skips CDN IPs) |
+| **Active** *(scope-approved only)* | `probe` / `probe_all` (TLS + HTML `<a href>`/`<form>` discovery + JS bundles + `.map` source maps + OpenAPI), `exposures` (15 fixed config/metadata paths + soft-404 suppression), `cors` (credentialed reflection check), `graphql` (read-only `__schema` introspection check), `verify` (single GET/HEAD, no redirects, skips destructive route names), `origin` (CDN origin SNI check) | `httpx` / `httpx_all` (ProjectDiscovery), `nmap` (`-Pn -sT -sV`, top 1000 ports, skips CDN IPs) |
 
 **Built-in UI Presets:**
 - **Full Passive** — All available passive collectors
@@ -148,11 +149,15 @@ python3 ghostrecon.py review --case acme
 python3 ghostrecon.py watch --case acme --domain acme.com --org acme-corp --auto-sweep --interval 60 --max-cycles 0
 python3 ghostrecon.py watch --case acme --stop
 
-# Reports, SIEM IOCs, STIX 2.1 bundles, and local vault reveal
+# Reports, per-finding Markdown write-ups, HTTP receipts, SIEM IOCs, STIX 2.1, and local vault reveal
 python3 ghostrecon.py report --case acme > brief.md
+python3 ghostrecon.py finding-report <FINDING_ID> --case acme
+python3 ghostrecon.py exchanges --case acme --limit 50
 python3 ghostrecon.py export-iocs --case acme --format csv > iocs.csv
 python3 ghostrecon.py export-iocs --case acme --format stix > bundle.json
 python3 ghostrecon.py reveal --case acme --hash <SECRET_VALUE_HASH>
+# Optional local Docker demo lab mode (strictly off by default; loopback target must also be in scope.json)
+python3 ghostrecon.py --allow-loopback probe --mode active --target 127.0.0.1
 ```
 
 ---

@@ -236,3 +236,96 @@ def render(state, scope):
         lines.append("No exposures in triage.")
     lines.extend(["", "## Entity relationships", "", *graph(planner, findings)])
     return "\n".join(lines)
+
+
+def finding_report(db, finding_id, *, case_name="", exchanges=()):
+    """Render a standalone, proof-first Markdown report for a single finding (credential-masked)."""
+    finding = db.findings.get("findings", {}).get(finding_id)
+    if not isinstance(finding, dict):
+        raise ValueError(f"Finding not found: {finding_id}")
+    planner = db.planner
+    art_id = finding.get("artifact", "")
+    artifact = planner.get("artifacts", {}).get(art_id, {})
+    facts = artifact.get("facts") if isinstance(artifact.get("facts"), dict) else {}
+    tier = priority.tier(finding, artifact).upper()
+    title = what(finding, artifact)
+    asset = asset_label(planner, artifact)
+    pivot = planner.get("pivots", {}).get(artifact.get("pivot", ""), {})
+    source = pivot.get("source") or artifact.get("source_platform") or "unknown"
+    sha = artifact.get("sha256_of_evidence", "")
+
+    lines = [f"# [{tier}] {title}", ""]
+    if case_name:
+        lines.append(f"- **Case:** `{scrub(case_name)}`")
+    lines.append(f"- **Finding ID:** `{finding_id[:16]}`")
+    lines.append(f"- **Asset:** `{scrub(asset)}`")
+    lines.append(f"- **Status:** `{finding.get('status', 'unverified')}` (confidence: `{artifact.get('confidence', 'unknown')}`)")
+    lines.append(f"- **Detection Source:** `{scrub(str(source))}`")
+    if sha:
+        lines.append(f"- **Evidence SHA-256:** `{sha}`")
+    if artifact.get("first_seen"):
+        lines.append(f"- **First Seen (UTC):** {artifact['first_seen']}")
+    if finding.get("ir_escalated"):
+        lines.append("- **IR Escalated:** Yes")
+
+    lines.extend(["", "## Summary & Assessment", ""])
+    note = facts.get("note")
+    if isinstance(note, str) and note.strip():
+        lines.append(scrub(note.strip()))
+    else:
+        lines.append(f"{title} observed on `{scrub(asset)}` via `{scrub(str(source))}`.")
+
+    review = finding.get("review")
+    if isinstance(review, dict):
+        lines.extend(["", "## Reviewer Verdict", ""])
+        lines.append(f"- **Verdict:** `{review.get('verdict', 'unreviewed')}` | **Impact:** `{review.get('impact', 'unknown')}`")
+        pre = review.get("preconditions") or []
+        lines.append("- **Preconditions:** " + (", ".join(scrub(str(p)) for p in pre) if pre else "None"))
+        if review.get("reason"):
+            lines.append(f"- **Reasoning:** {scrub(str(review['reason']))}")
+
+    lines.extend(["", "## Recorded Evidence (Credential-Masked)", ""])
+    if artifact.get("masked_preview"):
+        lines.append(f"- **Masked Preview:** `{scrub(str(artifact['masked_preview']))}`")
+    if artifact.get("repo_or_url"):
+        loc = f"{artifact['repo_or_url']}" + (f" ({artifact['file_path']})" if artifact.get("file_path") else "")
+        lines.append(f"- **Location:** `{scrub(loc)}`")
+    if facts:
+        compact = json.dumps(facts, indent=2, ensure_ascii=True)[:3000]
+        lines.extend(["```json", scrub(compact), "```"])
+
+    matched_receipt = None
+    for ex in exchanges or ():
+        if sha and ex.get("response_sha256") == sha:
+            matched_receipt = ex
+            break
+        if asset and asset != "unknown asset" and asset in str(ex.get("url", "")):
+            matched_receipt = matched_receipt or ex
+    if matched_receipt:
+        lines.extend([
+            "",
+            "<details><summary>HTTP Receipt (auth/secret headers masked)</summary>",
+            "",
+            "```http",
+            f"{matched_receipt.get('method', 'GET')} {matched_receipt.get('url', '')}",
+            f"HTTP {matched_receipt.get('status', 0)} ({matched_receipt.get('response_bytes', 0)} bytes, sha256={matched_receipt.get('response_sha256', '')[:16]})",
+        ])
+        if matched_receipt.get("response_headers"):
+            lines.append(scrub(str(matched_receipt["response_headers"]))[:1500])
+        if matched_receipt.get("body_preview"):
+            lines.extend(["", scrub(str(matched_receipt["body_preview"]))[:1200]])
+        lines.extend(["```", "</details>"])
+
+    lines.extend([
+        "",
+        "## Remediation Checklist",
+        "",
+        "1. Verify ownership and confirm whether this exposure is intentional or public-safe.",
+        "2. Rotate or revoke any exposed credentials and restrict public access if unintended.",
+        "3. Re-run GhostRecon verification to confirm remediation and mark the finding `remediated`.",
+        "",
+        "---",
+        "*Generated locally by GhostRecon with credentials masked.*",
+        "",
+    ])
+    return "\n".join(lines)

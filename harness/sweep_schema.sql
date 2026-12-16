@@ -73,3 +73,20 @@ CREATE TABLE IF NOT EXISTS invocation_records (
     finished_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS invocation_records_run ON invocation_records(run_id, id);
+
+-- Structured HTTP receipt ledger for active target requests (auth/secret headers masked, body capped).
+CREATE TABLE IF NOT EXISTS http_exchanges (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at TEXT NOT NULL,
+    method TEXT NOT NULL,
+    url TEXT NOT NULL,
+    status INTEGER NOT NULL DEFAULT 0,
+    error_text TEXT NOT NULL DEFAULT '',
+    request_headers TEXT NOT NULL DEFAULT '',
+    response_headers TEXT NOT NULL DEFAULT '',
+    body_preview TEXT NOT NULL DEFAULT '',
+    body_truncated INTEGER NOT NULL DEFAULT 0,
+    response_bytes INTEGER NOT NULL DEFAULT 0,
+    response_sha256 TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS http_exchanges_url ON http_exchanges(url, id);

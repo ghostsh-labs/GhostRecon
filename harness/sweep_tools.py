@@ -50,7 +50,7 @@ class SweepTool:
             return ["collect", "--tool", "trufflehog", "--target", root_domain, "--repo", target]
         if name == "verify":
             return ["verify", "--url", target, "--mode", "active"]
-        if name in {"exposures", "origin"}:
+        if name in {"exposures", "origin", "cors", "graphql"}:
             return [name, "--target", target, "--mode", "active"]
         if name == "takeover":
             return ["takeover", "--target", target, "--mode", "passive"]
@@ -116,6 +116,10 @@ TOOLS = {tool.name: tool for tool in (
     SweepTool("exposures", "active", ("domain", "ip"), "GET a fixed list of 15 well-known config and metadata paths "
               "(/.git/HEAD, /.env, /swagger.json, /actuator/env, /server-status...) with soft-404 filtering. Secret "
               "values are never stored."),
+    SweepTool("cors", "active", ("domain", "ip"), "Read-only CORS check: tests untrusted Origin headers on GET / "
+              "and flags only credentialed reflection (ACAO reflection with Access-Control-Allow-Credentials: true)."),
+    SweepTool("graphql", "active", ("domain", "ip"), "Read-only GraphQL introspection check on /graphql, "
+              "/api/graphql, and /v1/graphql (queries __schema only; never invokes mutations)."),
     SweepTool("origin", "active", ("domain",), "For a CDN-fronted host: find candidate origin IPs (case evidence "
               "serving the same certificate or favicon, the domain's SPF sender addresses and mail servers from "
               "dns_records, Censys if configured) and confirm by TLS handshake with the host's SNI. Needs the host's "
@@ -180,7 +184,7 @@ TOOL_PRESETS = {
         "label": "Active Surface",
         "mode": "active",
         "tools": ["ct", "subfinder", "dnsx", "dnsx_all", "httpx", "httpx_all", "probe", "probe_all",
-                  "exposures", "verify", "origin", "nmap", "vulns"],
+                  "exposures", "cors", "graphql", "verify", "origin", "nmap", "vulns"],
     },
 }
 

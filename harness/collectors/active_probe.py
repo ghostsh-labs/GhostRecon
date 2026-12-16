@@ -141,6 +141,98 @@ class ScriptSources(HTMLParser):
             self._inline_bytes += len(chunk)
 
 
+class PageTargets(HTMLParser):
+    """Deterministically extract <a href>, <link href>, and <form action> targets (with field names)
+    from an already-fetched HTML page without any external dependencies."""
+
+    def __init__(self):
+        super().__init__()
+        self.links = []
+        self.forms = []
+        self._form = None
+
+    def handle_starttag(self, tag, attrs):
+        pairs = {k.lower(): (v or "").strip() for k, v in attrs if k}
+        if tag in ("a", "link"):
+            href = pairs.get("href", "")
+            if href and len(self.links) < 120:
+                self.links.append(href)
+        elif tag == "form":
+            if len(self.forms) < 30:
+                method = (pairs.get("method") or "GET").upper()
+                if method not in {"GET", "POST"}:
+                    method = "GET"
+                self._form = {"action": pairs.get("action", ""), "method": method, "fields": []}
+                self.forms.append(self._form)
+        elif tag in ("input", "textarea", "select", "button") and self._form is not None:
+            name = pairs.get("name", "")
+            if name and name not in self._form["fields"] and len(self._form["fields"]) < 20:
+                self._form["fields"].append(name[:64])
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self._form = None
+
+
+def extract_page_targets(network, host, html_text):
+    """Return (in_scope_hosts, url_references, form_summaries) from a fetched HTML document."""
+    if "<" not in html_text:
+        return [], [], []
+    parser = PageTargets()
+    parser.feed(html_text[:INLINE_SCRIPT_CAP])
+    base = f"https://{host}/"
+    hosts, urls, form_summaries = set(), [], []
+    seen_urls = set()
+
+    def accept(raw_url):
+        raw_url = (raw_url or "").strip()
+        if not raw_url:
+            return None
+        low = raw_url.lower()
+        if low.startswith(("#", "javascript:", "mailto:", "tel:", "data:")):
+            return None
+        resolved = urljoin(base, raw_url)
+        parts = urlsplit(resolved)
+        if parts.scheme not in {"http", "https"} or not parts.hostname:
+            return None
+        try:
+            target_host = domain(parts.hostname)
+        except ValueError:
+            return None
+        if not network.scope.includes(target_host) or network.scope.excluded(target_host):
+            return None
+        path = parts.path or "/"
+        if not SAFE_PATH.fullmatch(path) or "/../" in path + "/":
+            return None
+        if path.lower().endswith(STATIC) or action_named(path):
+            return None
+        hosts.add(target_host)
+        clean = f"https://{target_host}{path}"
+        return clean
+
+    for form in parser.forms:
+        target = accept(form["action"] or "/")
+        if not target:
+            continue
+        if len(form_summaries) < 10:
+            form_summaries.append({"method": form["method"], "url": target, "fields": form["fields"]})
+        if target not in seen_urls and len(urls) < 25 and urlsplit(target).path != "/":
+            seen_urls.add(target)
+            urls.append(target)
+
+    for href in parser.links:
+        target = accept(href)
+        if not target or target in seen_urls:
+            continue
+        path = urlsplit(target).path
+        if path == "/" or len(urls) >= 25:
+            continue
+        seen_urls.add(target)
+        urls.append(target)
+
+    return sorted(hosts)[:100], urls, form_summaries
+
+
 def metadata_values(path, text):
     for _, value in metadata_entries(path, text):
         yield value
@@ -412,6 +504,13 @@ def collect(network, host):
                     script_hosts = sorted(set(script_hosts) | set(inline_hosts))[:100]
                     if inline_urls:
                         facts["url_references"] = inline_urls
+                page_hosts, page_urls, page_forms = extract_page_targets(network, host, text)
+                if page_hosts:
+                    script_hosts = sorted(set(script_hosts) | set(page_hosts))[:100]
+                if page_urls:
+                    facts["url_references"] = sorted(set(facts.get("url_references", [])) | set(page_urls))[:100]
+                if page_forms:
+                    facts["discovered_forms"] = page_forms
                 if script_hosts:
                     facts["hostnames"] = sorted(set(facts.get("hostnames", [])) | set(script_hosts))[:100]
         elif path == "/favicon.ico":

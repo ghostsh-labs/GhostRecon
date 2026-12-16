@@ -3,8 +3,15 @@
 
 import ipaddress
 import json
+import os
 import re
 from dataclasses import dataclass
+
+
+def allow_loopback():
+    """Opt-in flag for testing active recon against a local Docker demo lab on 127.0.0.1/::1.
+    Always OFF by default so production SSRF/loopback protection is never weakened."""
+    return os.getenv("GHOSTRECON_ALLOW_LOOPBACK") == "1"
 
 
 def ip(value):
@@ -112,7 +119,8 @@ class Scope:
 
     def require_address(self, host, address):
         self.require(host)
-        if (self.excluded(str(address)) or address.is_loopback or address.is_link_local
+        loopback_ok = allow_loopback() and address.is_loopback and self.includes(str(address))
+        if (self.excluded(str(address)) or (address.is_loopback and not loopback_ok) or address.is_link_local
                 or address.is_unspecified or address.is_multicast or address.is_reserved
                 or (not address.is_global and not self.includes(str(address)))):
             raise ValueError("Resolved address is outside investigation scope")

@@ -120,7 +120,7 @@ async function refresh() {
     document.querySelector("#canvas-workspace").scrollIntoView({behavior: "smooth", block: "start"});
   };
   renderFindings(document.querySelector("#findings-panel"), state,
-    (route, body) => scoped(slug, route, body), refresh, report, show, meta?.title || slug);
+    (route, body) => scoped(slug, route, body), refresh, report, show, meta?.title || slug, slug);
 }
 
 function reload() {

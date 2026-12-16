@@ -421,3 +421,107 @@ def confirm_origin(network, host, candidate, fingerprints):
 
 def json_digest(value):
     return digest(json.dumps(value, sort_keys=True, ensure_ascii=True).encode("ascii"))
+
+
+GRAPHQL_PATHS = ("/graphql", "/api/graphql", "/v1/graphql")
+GRAPHQL_GET_QUERY = "?query=%7B__schema%7BqueryType%7Bname%7DmutationType%7Bname%7Dtypes%7Bname%20kind%7D%7D%7D"
+
+
+def cors_check(network, host):
+    """Deterministic read-only CORS check: tests 3 untrusted Origin headers on GET / and flags ONLY
+    credentialed reflection (Access-Control-Allow-Credentials: true with reflected untrusted Origin).
+    Benign ACAO: * without credentials is never flagged."""
+    host = endpoint(host)
+    network.require_active(host)
+    address = network.address(host)
+    probes = (
+        ("arbitrary_origin", "https://evil.example", "high"),
+        ("prefix_bypass", f"https://{host}.evil.example", "medium"),
+        ("null_origin", "null", "medium"),
+    )
+    results = []
+    worst = None
+    for label, origin_val, severity in probes:
+        network.scope.require_address(host, address)
+        exchange = network.request(host, address, "GET", "/", origin=origin_val)
+        status, headers, _ = exchange
+        names = {k.lower(): v.strip() for k, v in headers}
+        acao = names.get("access-control-allow-origin", "")
+        acac = names.get("access-control-allow-credentials", "").lower()
+        reflected = acac == "true" and acao.lower() == origin_val.lower()
+        entry = {
+            "probe": label,
+            "origin": origin_val,
+            "http_status": status,
+            "allow_origin": scrub(acao)[:120],
+            "allow_credentials": acac == "true",
+            "reflected_with_credentials": reflected,
+        }
+        results.append(entry)
+        if reflected and (worst is None or (severity == "high" and worst[0] != "high")):
+            worst = (severity, label, origin_val, status, exchange)
+    facts = {"host": host, "address": str(address), "path": "/", "cors_probes": results}
+    if worst is not None:
+        severity, label, origin_val, status, exchange = worst
+        web_posture.flag(
+            facts, severity,
+            f"Credentialed CORS reflection ({label}): Origin {origin_val} reflected with "
+            f"Access-Control-Allow-Credentials: true (HTTP {status}).",
+        )
+        return observation(host, exchange, facts)
+    return clean_facts(facts), json_digest(facts), [], host
+
+
+def graphql_check(network, host):
+    """Deterministic read-only GraphQL introspection check on standard paths (/graphql, /api/graphql,
+    /v1/graphql). Uses GET introspection first and falls back to a single fixed read-only POST
+    __schema query if HTTP 405 is returned; never invokes mutations."""
+    host = endpoint(host)
+    network.require_active(host)
+    address = network.address(host)
+    checked = []
+    for path in GRAPHQL_PATHS:
+        network.scope.require_address(host, address)
+        exchange = network.request(host, address, "GET", path + GRAPHQL_GET_QUERY)
+        status, _, body = exchange
+        if status == 405 or (status in (400, 415) and b"graphql" in body.lower()):
+            network.scope.require_address(host, address)
+            exchange = network.request(host, address, "POST", path, graphql_introspect=True)
+            status, _, body = exchange
+        schema = None
+        if 200 <= status < 300:
+            try:
+                parsed = json.loads(body.decode("utf-8", errors="replace"))
+                if isinstance(parsed, dict) and isinstance(parsed.get("data"), dict):
+                    candidate = parsed["data"].get("__schema")
+                    if isinstance(candidate, dict) and isinstance(candidate.get("types"), list):
+                        schema = candidate
+            except ValueError:
+                schema = None
+        checked.append({"path": path, "http_status": status, "introspection_open": schema is not None})
+        if schema is not None:
+            types = [t for t in schema.get("types", []) if isinstance(t, dict) and not str(t.get("name", "")).startswith("__")]
+            query_type = (schema.get("queryType") or {}).get("name") if isinstance(schema.get("queryType"), dict) else ""
+            mutation_type = (schema.get("mutationType") or {}).get("name") if isinstance(schema.get("mutationType"), dict) else ""
+            facts = {
+                "host": host,
+                "address": str(address),
+                "path": path,
+                "http_status": status,
+                "graphql_introspection": {
+                    "open": True,
+                    "query_type": scrub(str(query_type or ""))[:64],
+                    "mutation_type": scrub(str(mutation_type or ""))[:64],
+                    "user_type_count": len(types),
+                    "sample_types": [scrub(str(t.get("name", "")))[:64] for t in types[:15]],
+                },
+                "checked_paths": checked,
+            }
+            web_posture.flag(
+                facts, "medium",
+                f"Public GraphQL schema introspection enabled at {path} ({len(types)} non-internal types"
+                + (f", mutation root {mutation_type}" if mutation_type else "") + ").",
+            )
+            return observation(host, exchange, facts)
+    facts = {"host": host, "address": str(address), "graphql_introspection": {"open": False}, "checked_paths": checked}
+    return clean_facts(facts), json_digest(facts), [], host

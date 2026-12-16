@@ -158,7 +158,9 @@ RECON_PLANNER_SYSTEM = (
     "Prefer them to stopping: dig into what the evidence already names before concluding.\n"
     "Output ONLY a JSON array of at most MAX_INTENTS objects, each "
     '{"tool":"<name from TOOLS>","target":"<asset>","reason":"<what this should reveal and why now>",'
-    '"lead_id":"<optional id from LEADS>"}. '
+    '"priority":5,"lead_id":"<optional id from LEADS>"}. Use priority 8-10 for direct leak leads, '
+    "hypothesis_check leads, or exposed staging/admin/API targets; use 1-5 for broad discovery. Higher-priority "
+    "intents are dispatched first. "
     "Output [] only when no new useful recon step remains."
 )
 
@@ -1120,9 +1122,9 @@ class Sweep:
             self.note("planner", "warning", "Planner reply contained no JSON intent list", invocation=invocation)
             return [], assets, []
         budget = self.cfg.max_tool_calls - self.counters.values()["tool_calls"]
-        intents, chosen, refused = [], set(), []
-        for item in proposed[:MAX_INTENTS * 2]:
-            if len(intents) >= min(MAX_INTENTS, budget):
+        ranked, chosen, refused = [], set(), []
+        for idx, item in enumerate(proposed[:MAX_INTENTS * 2]):
+            if len(ranked) >= min(MAX_INTENTS, budget):
                 break
             try:
                 name, target, reason = self.validate(item, assets, done, chosen)
@@ -1136,10 +1138,18 @@ class Sweep:
                 continue
             chosen.add((name, target))
             lead = self.lead_of(item)
+            raw_prio = item.get("priority") if isinstance(item, dict) else None
+            prio = raw_prio if isinstance(raw_prio, int) and not isinstance(raw_prio, bool) else (8 if lead else 5)
+            prio = max(1, min(10, prio))
+            ranked.append((prio, idx, name, target, reason, lead))
+        ranked.sort(key=lambda row: (-row[0], row[1]))
+        intents = []
+        for prio, _, name, target, reason, lead in ranked:
             intents.append((name, target, reason, lead))
-            self.note("planner", "intent", f"{name} → {target}" + (f" [lead {lead}]" if lead else "")
+            detail = {"priority": prio, **({"lead_id": lead} if lead else {})}
+            self.note("planner", "intent", f"[p{prio}] {name} → {target}" + (f" [lead {lead}]" if lead else "")
                       + (f": {reason}" if reason else ""), tool=name, target=target, invocation=invocation,
-                      detail=json.dumps({"lead_id": lead}) if lead else "")
+                      detail=json.dumps(detail))
         return intents, assets, refused
 
     # Worker ----------------------------------------------------------------------------

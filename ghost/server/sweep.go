@@ -525,6 +525,60 @@ func (routes *caseRoutes) registerSweeps(mux *http.ServeMux, host string) {
 		}
 		writeJSON(w, http.StatusOK, readAlertsTail(options.caseDir(slug), 100))
 	})
+	mux.HandleFunc("GET /api/cases/{slug}/exchanges", func(w http.ResponseWriter, r *http.Request) {
+		slug, ok := caseOf(w, r, r.PathValue("slug"))
+		if !ok {
+			return
+		}
+		type reportBackend interface {
+			Exchanges(context.Context, string, int) (json.RawMessage, error)
+		}
+		rb, ok := routes.backend.(reportBackend)
+		if !ok {
+			http.Error(w, "HTTP receipts are unavailable.", http.StatusNotFound)
+			return
+		}
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		result, err := rb.Exchanges(r.Context(), slug, limit)
+		reply(w, result, err)
+	})
+	mux.HandleFunc("GET /api/cases/{slug}/findings/{id}/report", func(w http.ResponseWriter, r *http.Request) {
+		slug, ok := caseOf(w, r, r.PathValue("slug"))
+		if !ok {
+			return
+		}
+		findingID := r.PathValue("id")
+		if !nodeID.MatchString(findingID) {
+			reply(w, nil, intake.ErrInvalid)
+			return
+		}
+		type reportBackend interface {
+			FindingReport(context.Context, string, string) (json.RawMessage, error)
+		}
+		rb, ok := routes.backend.(reportBackend)
+		if !ok {
+			http.Error(w, "Finding report export is unavailable.", http.StatusNotFound)
+			return
+		}
+		raw, err := rb.FindingReport(r.Context(), slug, findingID)
+		if err != nil {
+			reply(w, nil, err)
+			return
+		}
+		var doc struct {
+			Markdown string `json:"markdown"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			http.Error(w, "Malformed finding report.", http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+		if r.URL.Query().Get("download") == "1" {
+			w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="ghostrecon-finding-%s.md"`, findingID[:12]))
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(doc.Markdown))
+	})
 	mux.HandleFunc("GET /api/cases/{slug}/scope", func(w http.ResponseWriter, r *http.Request) {
 		slug, ok := caseOf(w, r, r.PathValue("slug"))
 		if !ok {
