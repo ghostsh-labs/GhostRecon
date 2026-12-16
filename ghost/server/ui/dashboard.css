@@ -598,6 +598,8 @@ dialog::backdrop { background: rgba(5, 8, 13, .8); }
 .health-grid strong { font-size: 13px; }
 .health-grid p, .health-panel ul { font: 12px/1.6 var(--mono); color: var(--secondary); overflow-wrap: anywhere; margin: 5px 0; }
 .health-panel summary { cursor: pointer; font-size: 13px; margin-top: 10px; }
+#optional-watch > summary { margin-top: 0; }
+#watch-status { margin-left: 12px; font: 11px/1.5 var(--mono); color: var(--secondary); }
 .health-panel ul { max-height: 180px; overflow: auto; }
 .health-panel [data-error="true"], #watch-status[data-state="failed"], #sweep-status[data-state="degraded"] { color: var(--amber); }
 #sweep-status { font: 11px/1.5 var(--mono); color: var(--secondary); overflow-wrap: anywhere; }

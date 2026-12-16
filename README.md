@@ -67,7 +67,9 @@ Open **`http://127.0.0.1:8787/`** in your browser:
 
 ---
 
-## Monitoring health
+## Assessment health
+
+GhostRecon focuses on external exposure during individual assessments. Internal systems, organizational audit logs and ongoing monitoring are outside the assessment scope. The existing watcher remains available under **Optional watch tools** and reports its results separately.
 
 The dashboard shows completed, failed, skipped and unfinished checks, AI response errors, the latest confirmed evidence time and unresolved findings for the selected case. Expand the watch details to see the last successful time for each recorded check and asset. Counts describe attempted work. They cannot establish that every asset or potential exposure was checked.
 

@@ -55,7 +55,7 @@ export function bindWatch({form, status, feed, api, changed}) {
     const degraded = renderHealth(state?.health);
     status.dataset.state = degraded ? "failed" : active ? "running" : "idle";
     const summaryParts = [active ? "Watching" : "Idle"];
-    if (degraded) summaryParts.push("Check monitoring health");
+    if (degraded) summaryParts.push("Review watch checks and delivery");
     if (state?.known_hosts?.length) summaryParts.push(`${state.known_hosts.length} known host(s)`);
     if (alerts.length) summaryParts.push(`${alerts.length} recent alert(s)`);
     if (state?.updated_at) summaryParts.push(`updated ${String(state.updated_at).slice(11, 19)} UTC`);
