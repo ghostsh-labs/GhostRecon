@@ -4,9 +4,12 @@
 import http.client
 import ipaddress
 import json
+import os
 import re
+import shutil
 import socket
 import ssl
+import subprocess
 import time
 from urllib.parse import urlencode, urlsplit
 
@@ -64,6 +67,35 @@ CA_ISSUERS_OID = bytes.fromhex("06082b06010505073002")  # id-ad-caIssuers
 PKCS7_SIGNED_OID = bytes.fromhex("06092a864886f70d010702")
 MAX_ISSUERS = 3  # issuer certificates fetched for one host, at most
 MAX_ISSUER_BYTES = 16384
+
+
+_VPN_CACHE = {"checked_at": 0.0, "ok": False, "detail": ""}
+
+
+def require_vpn_connected():
+    """Opt-in VPN egress safety gate (GHOSTRECON_REQUIRE_VPN=1). Strictly a no-op when unset.
+    When enabled, refuses active target traffic unless Mullvad VPN reports Connected."""
+    if os.getenv("GHOSTRECON_REQUIRE_VPN") != "1":
+        return
+    now = time.monotonic()
+    if now - _VPN_CACHE["checked_at"] < 10.0 and _VPN_CACHE["ok"]:
+        return
+    binary = shutil.which("mullvad")
+    if not binary:
+        _VPN_CACHE.update({"checked_at": now, "ok": False, "detail": "mullvad CLI not found"})
+        raise ValueError("Active recon blocked: GHOSTRECON_REQUIRE_VPN=1 but mullvad CLI is not installed")
+    try:
+        proc = subprocess.run([binary, "status"], stdin=subprocess.DEVNULL, capture_output=True,
+                              timeout=10, check=False)
+        out = (proc.stdout or b"").decode("utf-8", errors="replace").strip()
+    except (OSError, subprocess.SubprocessError) as err:
+        _VPN_CACHE.update({"checked_at": now, "ok": False, "detail": str(err)})
+        raise ValueError(f"Active recon blocked: GHOSTRECON_REQUIRE_VPN=1 and mullvad status failed: {err}") from None
+    first_line = out.splitlines()[0].strip() if out else "unknown"
+    ok = proc.returncode == 0 and first_line.lower().startswith("connected")
+    _VPN_CACHE.update({"checked_at": now, "ok": ok, "detail": first_line})
+    if not ok:
+        raise ValueError(f"Active recon blocked: GHOSTRECON_REQUIRE_VPN=1 but Mullvad is not Connected ({scrub(first_line)[:120]})")
 
 
 def request_timeout(host):
@@ -511,6 +543,7 @@ class Network:
     def require_active(self, host):
         if self.mode != "active":
             raise ValueError("Active collection requires explicit active mode")
+        require_vpn_connected()
         self.scope.require(host)
 
     def address(self, host):

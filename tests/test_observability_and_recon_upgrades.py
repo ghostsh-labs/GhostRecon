@@ -206,3 +206,55 @@ def test_opt_in_allow_loopback_off_by_default_and_gated_by_scope(tmp_path, monke
     other_scope = _make_scope(tmp_path, allow=("app.example.test",))
     with pytest.raises(ValueError):
         other_scope.require_address("app.example.test", ip("127.0.0.1"))
+
+
+def test_edge_appliance_and_stack_fingerprinting_from_response_body():
+    from harness import web_posture
+
+    posture = web_posture.inspect(
+        200,
+        [("Server", "nginx"), ("X-Drupal-Cache", "HIT")],
+        b'<html><a href="/dana-na/auth/url_default/welcome.cgi">Pulse Secure</a><script src="/_next/static/app.js"></script></html>',
+    )
+    assert "Ivanti Connect Secure" in posture["appliances"]
+    assert "Drupal" in posture["detected_stacks"]
+    assert "Next.js" in posture["detected_stacks"]
+
+
+def test_risky_ports_flags_exposed_db_and_skips_cdn_ips():
+    from harness import web_posture
+
+    cdn_facts = {"ports": [80, 443, 6379], "tags": ["cdn"]}
+    assert web_posture.flag_risky_ports(cdn_facts) is False
+    assert "disclosure" not in cdn_facts
+
+    host_facts = {"ports": [443, 6379, 2375], "tags": []}
+    assert web_posture.flag_risky_ports(host_facts) is True
+    assert host_facts["severity"] == "critical"
+    assert host_facts["disclosure"] is True
+    assert [row["port"] for row in host_facts["risky_ports"]] == [2375, 6379]
+
+
+def test_opt_in_vpn_egress_gate_blocks_when_disconnected(monkeypatch):
+    import subprocess
+    from harness import recon
+
+    recon._VPN_CACHE.update({"checked_at": 0.0, "ok": False, "detail": ""})
+    monkeypatch.delenv("GHOSTRECON_REQUIRE_VPN", raising=False)
+    recon.require_vpn_connected()  # no-op when unset
+
+    monkeypatch.setenv("GHOSTRECON_REQUIRE_VPN", "1")
+    monkeypatch.setattr(recon.shutil, "which", lambda name: "/usr/bin/mullvad")
+    monkeypatch.setattr(
+        recon.subprocess, "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout=b"Disconnected\n", stderr=b""),
+    )
+    with pytest.raises(ValueError, match="Mullvad is not Connected"):
+        recon.require_vpn_connected()
+
+    recon._VPN_CACHE.update({"checked_at": 0.0, "ok": False, "detail": ""})
+    monkeypatch.setattr(
+        recon.subprocess, "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout=b"Connected to us-nyc-wg-001\n", stderr=b""),
+    )
+    recon.require_vpn_connected()

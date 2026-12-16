@@ -17,7 +17,8 @@ import traceback
 from pathlib import Path
 
 from harness import (batch, brief, cases, checks, dns_records, followup, ioc_export, orgs, overlaps, pivots,
-                     planner_context, reasoning, run_delta, stix, sweep_engine, takeover, vault, vulns, watch)
+                     planner_context, reasoning, run_delta, stix, sweep_engine, takeover, vault, vulns, watch,
+                     web_posture)
 from harness.collectors import (active_probe, cloud_passive, ct_live, github_events, github_leaks, github_remote,
                                 github_search, huggingface_passive, infra_history, ioc_enrich, kali_runner,
                                 kali_wrappers, package_recon, tenant_passive, urlscan_passive)
@@ -452,8 +453,15 @@ def collect(args, db, directory, scope, value):
         address = ioc_enrich.observed_ip(db.planner, value) if args.kind == "domain" else value
         records = ioc_enrich.collect(network, value, address)
         edge = pivot(db, args.kind, value, args.source, args.mode)
-        results = [observe(db, edge, platform, facts, sha256, rows)
-                   for facts, sha256, rows, platform in records]
+        cdn_ips = sweep_engine.cdn_addresses(db)
+        results = []
+        for facts, sha256, rows, platform in records:
+            flagged_ports = (isinstance(facts, dict) and not followup.in_cdn(address, cdn_ips)
+                             and web_posture.flag_risky_ports(facts))
+            row = observe(db, edge, platform, facts, sha256, rows)
+            if flagged_ports:
+                row["findings"] = list(dict.fromkeys([*row["findings"], db.finding(row["artifact"], "exposed_service")]))
+            results.append(row)
         return {"artifacts": [row["artifact"] for row in results],
                 "findings": [finding for row in results for finding in row["findings"]]}
     action = network.active if args.mode == "active" else network.passive
@@ -1351,6 +1359,9 @@ def adapter_target(args, scope):
     if scrub(value) != value or scope.excluded(value):
         raise ValueError("Invalid or excluded collection target")
     if expected == "active":
+        from harness.recon import require_vpn_connected
+
+        require_vpn_connected()
         scope.require(value)
         if args.tool == "nmap":
             kali_wrappers.public_address(scope, value, ip(value))
@@ -1381,7 +1392,15 @@ def prepare_tool_run(args, scope_path, directory):
 
 
 def record_tool_evidence(db, tool, edge, facts, sha256, rows, platform):
+    flagged_ports = False
+    if tool == "nmap" and isinstance(facts, dict):
+        cdn_ips = sweep_engine.cdn_addresses(db)
+        target_ip = facts.get("address") or facts.get("ip") or ""
+        if not (target_ip and followup.in_cdn(target_ip, cdn_ips)):
+            flagged_ports = web_posture.flag_risky_ports(facts)
     result = observe(db, edge, platform, facts, sha256, rows)
+    if flagged_ports:
+        result["findings"] = list(dict.fromkeys([*result["findings"], db.finding(result["artifact"], "exposed_service")]))
     if tool == "cloud_enum":
         for asset in facts["cloud_assets"]:
             if asset["access"] == "open" and asset["service"] != "azure_webapp":

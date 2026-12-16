@@ -41,6 +41,46 @@ AI_WORKBENCHES = (
     ("comfyui", "medium", re.compile(r"<title>\s*ComfyUI\s*</title>", re.I)),
     ("gradio_app", "low", re.compile(r"window\.gradio_config\s*=|<gradio-app\b", re.I)),
 )
+# Zero-extra-request edge VPN/gateway appliance & CMS/web-stack signatures (from already-fetched headers/body).
+APPLIANCE_SIGS = (
+    ("PAN-OS / GlobalProtect", ("globalprotect", "pan-os", "gpsslvpn", "clientless")),
+    ("Ivanti Connect Secure", ("ivanti", "pulse secure", "/dana-na/")),
+    ("Citrix ADC / Gateway", ("citrix", "netscaler", "/vpn/index.html", "ns_af")),
+    ("F5 BIG-IP", ("bigip", "big-ip", "f5-trafficshield", "mrhsessions")),
+    ("FortiGate / FortiOS", ("fortigate", "fortios", "fortinet", "/remote/login")),
+)
+STACK_SIGS = (
+    ("Next.js", ("/_next/static", "__next_data__")),
+    ("Nuxt", ("/_nuxt/", "__nuxt")),
+    ("Shopify", ("cdn.shopify.com", "x-shopify", "/cdn/shop/")),
+    ("WordPress", ("wp-content", "wp-json", "wp-includes")),
+    ("Drupal", ("/sites/default/files", "drupal-settings-json", "x-drupal")),
+    ("Laravel", ("laravel_session", "xsrf-token")),
+    ("Magento", ("/skin/frontend/", "mage/cookies", "x-magento")),
+    ("Adobe Experience Manager", ("/etc.clientlibs/", "/content/dam/")),
+    ("Salesforce Commerce", ("/on/demandware.store", "demandware.static")),
+)
+# High-risk database, admin, and unencrypted service ports on non-CDN IPs.
+RISKY_PORTS = {
+    2375: ("Docker API (unencrypted)", "critical"),
+    6379: ("Redis", "high"),
+    9200: ("Elasticsearch", "high"),
+    27017: ("MongoDB", "high"),
+    11211: ("Memcached", "high"),
+    445: ("SMB", "high"),
+    23: ("Telnet", "high"),
+    5432: ("PostgreSQL", "medium"),
+    3306: ("MySQL", "medium"),
+    1433: ("MSSQL", "medium"),
+    3389: ("RDP", "medium"),
+    5900: ("VNC", "medium"),
+    5985: ("WinRM", "medium"),
+    5986: ("WinRM-TLS", "medium"),
+    161: ("SNMP", "medium"),
+    389: ("LDAP", "medium"),
+    21: ("FTP", "low"),
+    636: ("LDAPS", "low"),
+}
 SECURITY_HEADERS = (("hsts", "strict-transport-security"), ("csp", "content-security-policy"),
                     ("x_content_type_options", "x-content-type-options"))
 RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
@@ -100,6 +140,14 @@ def inspect(status, headers, body):
     if origin:
         facts["cors"] = {"allow_origin": scrub(origin.strip())[:100],
                          "allow_credentials": names.get("access-control-allow-credentials", "").strip().lower() == "true"}
+    header_blob = " ".join(f"{k}:{v}" for k, v in headers).lower()
+    combined = header_blob + "\n" + text[:60_000].lower()
+    appliances = [label for label, needles in APPLIANCE_SIGS if any(n in combined for n in needles)]
+    if appliances:
+        facts["appliances"] = appliances
+    stacks = [label for label, needles in STACK_SIGS if any(n in combined for n in needles)]
+    if stacks:
+        facts["detected_stacks"] = stacks
     return facts
 
 
@@ -141,3 +189,32 @@ def annotate(facts, status, headers, body):
         if found:
             flag(facts, *found)
     return facts
+
+
+def flag_risky_ports(facts):
+    """Identify high-risk exposed DB/admin/unencrypted ports from InternetDB or Nmap facts.
+    Returns True if any risky port was flagged on the facts dict."""
+    if not isinstance(facts, dict):
+        return False
+    tags = {str(t).lower() for t in (facts.get("tags") or [])}
+    if "cdn" in tags:
+        return False
+    ports = set()
+    for item in facts.get("ports") or ():
+        if isinstance(item, int):
+            ports.add(item)
+    for svc in facts.get("services") or ():
+        if isinstance(svc, dict) and isinstance(svc.get("port"), int):
+            ports.add(svc["port"])
+    hits = sorted(
+        ({"port": p, "service": RISKY_PORTS[p][0], "severity": RISKY_PORTS[p][1]}
+         for p in ports if p in RISKY_PORTS),
+        key=lambda row: (-RANK[row["severity"]], row["port"]),
+    )
+    if not hits:
+        return False
+    facts["risky_ports"] = hits
+    worst = hits[0]["severity"]
+    summary = ", ".join(f"{h['port']}/{h['service']}" for h in hits[:8])
+    flag(facts, worst, f"Exposed high-risk service port(s) on non-CDN host: {summary}.")
+    return True
