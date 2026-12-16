@@ -32,7 +32,7 @@ export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/go/bin:/usr/local/bin:
 
 if [ "$install_apt" -eq 1 ]; then
     echo "==> Updating apt package index and installing base dependencies..."
-    sudo apt-get update -y
+    sudo apt-get update
     sudo apt-get install -y git python3 golang-go ca-certificates curl jq tmux
 
     echo "==> Installing Kali OSINT & recon packages (skipping any unavailable package)..."

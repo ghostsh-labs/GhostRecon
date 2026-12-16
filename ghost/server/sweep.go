@@ -445,7 +445,7 @@ func (routes *caseRoutes) registerSweeps(mux *http.ServeMux, host string) {
 		}
 		if input.Engine != "" {
 			switch input.Engine {
-			case "claude", "codex", "anthropic-api", "gemini-api", "openai-api", "ollama":
+			case "agy", "claude", "codex", "anthropic-api", "gemini-api", "openai-api", "ollama":
 			default:
 				reply(w, nil, intake.ErrInvalid)
 				return

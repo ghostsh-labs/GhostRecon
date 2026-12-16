@@ -69,7 +69,22 @@
         <label class="seed-input">Root asset<input name="seed" required maxlength="253" placeholder="example.org"></label>
         <label>Asset type<select name="kind"><option value="domain">Domain</option><option value="ip">IP address</option><option value="github_org">GitHub org</option></select></label>
         <label>Mode<select name="mode"><option value="passive">Passive</option><option value="active">Active (in-scope only)</option></select></label>
-        <label>Engine<select name="engine"><option value="claude">Claude CLI</option><option value="codex">Codex CLI</option><option value="gemini-api">Gemini API</option><option value="anthropic-api">Anthropic API</option><option value="openai-api">OpenAI API</option><option value="ollama">Local Ollama</option></select></label>
+        <label>Runner<select name="provider_kind"><option value="all">All engines</option><option value="cli">Terminal CLI ($0 API)</option><option value="api">API / Local LLM</option></select></label>
+        <label>Engine<select name="engine">
+          <optgroup label="Terminal CLI (subscription)">
+            <option value="agy">Antigravity CLI (agy)</option>
+            <option value="claude">Claude CLI</option>
+            <option value="codex">Codex CLI</option>
+          </optgroup>
+          <optgroup label="Direct API &amp; Local LLM">
+            <option value="gemini-api">Gemini API</option>
+            <option value="anthropic-api">Anthropic API</option>
+            <option value="openai-api">OpenAI API</option>
+            <option value="ollama">Local Ollama</option>
+          </optgroup>
+        </select></label>
+        <label>Model<input name="model" list="model-suggestions" maxlength="80" placeholder="default"></label>
+        <datalist id="model-suggestions"></datalist>
         <label>Rounds<input name="rounds" type="number" min="1" max="40" value="10"></label>
         <label class="consent"><input type="checkbox" name="analyze" checked> Analyst pass</label>
         <label id="sweep-consent" hidden class="consent"><input type="checkbox" name="consent"> I authorize active requests to targets in this case's scope.</label>
@@ -77,6 +92,49 @@
         <button id="sweep-until" type="button">Run until stop</button>
         <button id="sweep-stop" type="button" disabled>Stop</button>
       </form>
+      <div class="tool-box">
+        <div class="scope-head">
+          <strong>What to run</strong>
+          <small id="tool-summary">All available tools for the selected mode</small>
+        </div>
+        <div id="tool-presets" class="preset-bar" aria-label="Recon presets"></div>
+        <details id="tool-details" class="config-drawer">
+          <summary>Customize individual tools</summary>
+          <div class="tool-actions">
+            <button id="tools-all" type="button">Select all available</button>
+            <button id="tools-builtin" type="button">Built-in only (no Kali required)</button>
+            <button id="tools-clear" type="button">Clear</button>
+          </div>
+          <div id="tool-grid" class="tool-grid"></div>
+        </details>
+      </div>
+      <details id="engine-drawer" class="engine-box config-drawer">
+        <summary><strong>Engine &amp; API setup</strong> <small id="engine-summary">Checking local CLIs and API keys...</small></summary>
+        <div id="engine-badges" class="engine-badges"></div>
+        <form id="engine-settings-form" class="engine-settings-form">
+          <label>Default engine<select name="default_engine">
+            <option value="agy">Antigravity CLI (agy)</option>
+            <option value="claude">Claude CLI</option>
+            <option value="codex">Codex CLI</option>
+            <option value="gemini-api">Gemini API</option>
+            <option value="anthropic-api">Anthropic API</option>
+            <option value="openai-api">OpenAI API</option>
+            <option value="ollama">Local Ollama</option>
+          </select></label>
+          <label>Default model<input name="default_model" maxlength="80" placeholder="e.g. gemini-4-hydrogen-medium or gpt-4.1"></label>
+          <label>Fallback model (agy)<input name="fallback_model" maxlength="80" placeholder="e.g. claude-sonnet-5-5-low"></label>
+          <label>Effort (agy)<select name="effort"><option value="">Default</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">XHigh</option></select></label>
+          <label>Ollama URL<input name="ollama_url" maxlength="200" placeholder="http://127.0.0.1:11434/api/chat"></label>
+          <label>Gemini API key <small id="key-state-gemini-api" class="key-state"></small><input name="key_gemini" type="password" autocomplete="off" placeholder="Leave blank to keep current"></label>
+          <label>Anthropic API key <small id="key-state-anthropic-api" class="key-state"></small><input name="key_anthropic" type="password" autocomplete="off" placeholder="Leave blank to keep current"></label>
+          <label>OpenAI API key <small id="key-state-openai-api" class="key-state"></small><input name="key_openai" type="password" autocomplete="off" placeholder="Leave blank to keep current"></label>
+          <div class="engine-settings-actions">
+            <button class="primary" type="submit">Save settings</button>
+            <button id="engine-test-btn" type="button">Test selected engine</button>
+            <span id="engine-test-status" role="status" aria-live="polite"></span>
+          </div>
+        </form>
+      </details>
       <div class="scope-box">
         <div class="scope-head"><strong>Authorized scope</strong><small>Active tools (httpx, probe, nmap) only touch targets listed here.</small></div>
         <div id="scope-rules" class="scope-rules"></div>

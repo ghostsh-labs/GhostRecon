@@ -73,6 +73,12 @@ def on_path(binary):
 
 
 def locate(name):
+    if name == "amass":
+        # Kali's /usr/bin/amass wrapper runs `sudo libpostal_data` when libpostal data is absent,
+        # which fails under systemd NoNewPrivileges=yes. Call the real binary directly when present.
+        direct = Path("/usr/lib/amass/amass")
+        if direct.is_file() and os.access(direct, os.X_OK):
+            return str(direct)
     for binary in TOOLS[name].binaries:
         for path in on_path(binary):
             if name != "httpx" or projectdiscovery_httpx(path):
@@ -118,7 +124,7 @@ def authority(host):
     return f"[{host}]" if ":" in host else host
 
 
-def command(name, target, work, *, ports=None, sources=None, keyword=None, repo=None, targets=None):
+def command(name, target, work, *, ports=None, sources=None, keyword=None, repo=None, targets=None, binary_name=None):
     """Return (argv after the executable, stdin bytes or None). ``targets`` feeds a whole host list
     to dnsx or httpx in one run (batch mode)."""
     if targets is not None and (name not in {"dnsx", "httpx"} or not targets):
@@ -136,6 +142,9 @@ def command(name, target, work, *, ports=None, sources=None, keyword=None, repo=
     if name == "harvester":
         return ["-d", target, "-b", sources or HARVESTER_SOURCES, "-l", "500", "-f", str(work / "harvest")], None
     if name == "gau":
+        if binary_name == "getallurls":
+            # Kali's Debian getallurls package ships gau v1.x, which only supports -subs / -retries.
+            return ["-subs", "-retries", "3", target], None
         return ["--subs", "--threads", "5", "--timeout", "45", "--blacklist", GAU_SKIP, target], None
     if name == "dnstwist":
         return ["--registered", "--format", "json", target], None
@@ -203,7 +212,7 @@ def run(name, target, *, executable=None, timeout=None, **options):
         raise ValueError(missing(name))
     with tempfile.TemporaryDirectory(prefix=f"ghostrecon-{name}-") as folder:
         work = Path(folder)
-        argv, stdin = command(name, target, work, **options)
+        argv, stdin = command(name, target, work, binary_name=Path(executable).name, **options)
         feed = {"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}
         environment = {**os.environ, "NO_COLOR": "1"}
         started = time.monotonic()

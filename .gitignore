@@ -13,6 +13,9 @@ state/*
 *.log
 *.dump
 *.db
+*.sqlite
+*.sqlite-*
+*.tar.gz
 .env
 identities.*.yaml
 vault.json

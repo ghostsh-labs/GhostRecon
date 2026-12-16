@@ -249,18 +249,29 @@ def register_parser():
     auto.add_argument("--max-rounds", type=int, default=sweep_engine.DEFAULT_ROUNDS)
     auto.add_argument("--max-tool-calls", "--max-requests", dest="max_tool_calls", type=int,
                       default=sweep_engine.DEFAULT_TOOL_CALLS)
-    auto.add_argument("--engine", choices=reasoning.ENGINES, default="claude")
+    auto.add_argument("--engine", choices=reasoning.ENGINES, default=reasoning.default_engine())
+    auto.add_argument("--model", default="", help="optional model override for the selected engine")
+    auto.add_argument("--tools", default="", help="comma-separated subset of sweep tools to enable")
     auto.add_argument("--no-analyze", action="store_true", help="skip the analyst pass over new evidence")
     auto.add_argument("--stop", action="store_true", help="ask the running sweep in this case to stop")
     auto.add_argument("--quiet", action="store_true", help="do not print live progress to stderr")
     ask_parser = commands.add_parser("ask", allow_abbrev=False, help="ask about recorded sweep reasoning (read-only)")
     ask_parser.add_argument("--question", required=True)
     ask_parser.add_argument("--invocation", type=int, help="limit the context to one transcript")
-    ask_parser.add_argument("--engine", choices=reasoning.ENGINES, default="claude")
+    ask_parser.add_argument("--engine", choices=reasoning.ENGINES, default=reasoning.default_engine())
+    ask_parser.add_argument("--model", default="", help="optional model override")
     review_parser = commands.add_parser(
         "review", allow_abbrev=False,
         help="send exposures the analyst confirmed to the skeptical reviewer (unreviewed ones only)")
-    review_parser.add_argument("--engine", choices=reasoning.ENGINES, default="claude")
+    review_parser.add_argument("--engine", choices=reasoning.ENGINES, default=reasoning.default_engine())
+    commands.add_parser("capabilities", allow_abbrev=False,
+                        help="report installed CLI/API engines, tool availability, presets, and masked settings")
+    commands.add_parser("configure", allow_abbrev=False,
+                        help="update local GhostRecon engine/API settings from JSON on stdin")
+    test_eng = commands.add_parser("test-engine", allow_abbrev=False,
+                                   help="send a tiny readiness ping to verify a CLI or API engine")
+    test_eng.add_argument("--engine", choices=reasoning.ENGINES, default=reasoning.default_engine())
+    test_eng.add_argument("--model", default="", help="optional model override")
     scope_parser = commands.add_parser("scope", allow_abbrev=False, help="show or edit the active collection scope")
     scope_actions = scope_parser.add_subparsers(dest="scope_command", required=True)
     for name in ("show", "add", "remove"):
@@ -515,7 +526,7 @@ def run(args, db, directory):
         snapshot = reasoning.context(db, ROOT, args.mode, PASSIVE_KINDS, ACTIVE, args.preset, focus)
         if args.dry_run:
             return {"dry_run": True, "collection_source": args.source, "context": snapshot}
-        result.update(reasoning.apply(db, reasoning.invoke(args.engine or "claude", snapshot), validate))
+        result.update(reasoning.apply(db, reasoning.invoke(args.engine or reasoning.default_engine(), snapshot), validate))
         db.planner["reasoning_checkpoint"] = planner_context.counts(db)
     db.save()
     return result
@@ -1643,9 +1654,11 @@ def start_sweep(args, catalog, slug, named, directory, scope_path):
         return sub_dispatch(args, slug, named, *arguments)
 
     echo = None if args.quiet else (lambda line: print(line, file=sys.stderr, flush=True))
+    selected_tools = tuple(item.strip() for item in (args.tools or "").split(",") if item.strip())
     config = sweep_engine.SweepConfig(
         directory=directory, named=named, scope=scope, seed_kind=args.kind, seed_value=value, mode=args.mode,
-        goal=args.goal, engine=args.engine, max_rounds=args.max_rounds, max_tool_calls=args.max_tool_calls,
+        goal=args.goal, engine=args.engine, model=(args.model or "").strip(), tools=selected_tools,
+        max_rounds=args.max_rounds, max_tool_calls=args.max_tool_calls,
         analyze=not args.no_analyze, echo=echo)
     return sweep_engine.run_sweep(config, execute=execute_tool, describe=describe_error)
 
@@ -1693,7 +1706,23 @@ def main(argv=None):
     if args.command == "kali-check":
         print(json.dumps(kali_wrappers.availability()))
         return 0
+    if args.command == "capabilities":
+        from harness import sweep_tools
+
+        print(json.dumps({**reasoning.engine_capabilities(), **sweep_tools.catalog()}, ensure_ascii=True))
+        return 0
     try:
+        if args.command == "configure":
+            from harness import sweep_tools
+
+            patch = json.loads(sys.stdin.read(64 * 1024) or "{}")
+            reasoning.save_settings(patch)
+            print(json.dumps({**reasoning.engine_capabilities(), **sweep_tools.catalog()}, ensure_ascii=True))
+            return 0
+        if args.command == "test-engine":
+            print(json.dumps(reasoning.test_engine(args.engine, model=(args.model or "").strip() or None),
+                             ensure_ascii=True))
+            return 0
         result = dispatch(args)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError,
             RecursionError, http.client.HTTPException, subprocess.SubprocessError) as error:

@@ -286,6 +286,10 @@ func TestAskRouteValidatesAndAllowsOneQuestionPerCase(t *testing.T) {
 	if response.Code != 200 || !strings.Contains(response.Body.String(), "From invocation 3") || !strings.Contains(response.Body.String(), "gemini-api") {
 		t.Fatalf("ask returned %d %s", response.Code, response.Body)
 	}
+	agyResp := call(t, handler, "POST", "/api/cases/legacy/ask", `{"question":"why ct first?","invocation":3,"engine":"agy"}`)
+	if agyResp.Code != 200 || !strings.Contains(agyResp.Body.String(), `"agy"`) {
+		t.Fatalf("ask with agy returned %d %s", agyResp.Code, agyResp.Body)
+	}
 	done := make(chan int)
 	go func() { done <- call(t, handler, "POST", "/api/cases/legacy/ask", `{"question":"slow"}`).Code }()
 	<-entered

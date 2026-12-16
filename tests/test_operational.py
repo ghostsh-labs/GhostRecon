@@ -189,7 +189,7 @@ def test_engine_cannot_run_queued_work(case, monkeypatch, capsys, planning_mode,
         assert Investigation(case).planner["tasks"][uid]["status"] == "queued"
 
 
-@pytest.mark.parametrize("engine", ["claude", "codex"])
+@pytest.mark.parametrize("engine", ["agy", "claude", "codex"])
 def test_engine_stdio_isolated_from_case(case, monkeypatch, engine):
     monkeypatch.setattr(reasoning.shutil, "which", lambda name: name + ".exe")
 
@@ -197,6 +197,18 @@ def test_engine_stdio_isolated_from_case(case, monkeypatch, engine):
         assert command[0] == engine + ".exe"
         assert kwargs["cwd"] != str(case)
         assert kwargs["stderr"] == subprocess.PIPE
+        if engine == "agy":
+            assert "--input-format" in command and "stream-json" in command
+            assert "--disable-slash-commands" in command and "--sandbox" in command
+            assert command[command.index("--mode") + 1] == "plan"
+            frame = json.loads(kwargs["input"].decode("ascii").strip())
+            assert frame["event"] == "user"
+            assert json.loads(frame["message"]["content"]) == {"graph": "masked"}
+            stream = (
+                '{"event":"init","init":{"cwd":"/tmp"}}\n'
+                '{"event":"result","result":{"status":"SUCCESS","response":"model response"}}\n'
+            ).encode("utf-8")
+            return subprocess.CompletedProcess(command, 0, stdout=stream, stderr=b"")
         assert json.loads(kwargs["input"]) == {"graph": "masked"}
         if engine == "claude":
             assert "--restricted" in command and command[command.index("--tools") + 1] == ""
@@ -207,6 +219,78 @@ def test_engine_stdio_isolated_from_case(case, monkeypatch, engine):
 
     monkeypatch.setattr(reasoning.subprocess, "run", proc)
     assert reasoning.invoke(engine, {"graph": "masked"}) == "model response"
+
+
+def test_agy_engine_supports_model_effort_and_scrubs_errors(monkeypatch):
+    token = "ghp_" + "c" * 30
+    monkeypatch.setattr(reasoning.shutil, "which", lambda name: name)
+    monkeypatch.setenv("GHOSTRECON_MODEL", "gemini-4-hydrogen-medium")
+    monkeypatch.setenv("GHOSTRECON_EFFORT", "low")
+    seen = {}
+
+    def proc(command, **kwargs):
+        seen["cmd"] = command
+        stream = json.dumps({
+            "event": "result",
+            "result": {"status": "ERROR", "error": f"bad token {token}"},
+        }).encode("utf-8") + b"\n"
+        return subprocess.CompletedProcess(command, 1, stdout=stream, stderr=b"")
+
+    monkeypatch.setattr(reasoning.subprocess, "run", proc)
+    with pytest.raises(ValueError) as caught:
+        reasoning.invoke("agy", {"graph": "masked"})
+    assert seen["cmd"][seen["cmd"].index("--model") + 1] == "gemini-4-hydrogen-medium"
+    assert seen["cmd"][seen["cmd"].index("--effort") + 1] == "low"
+    assert "bad token [redacted]" in str(caught.value)
+    assert token not in str(caught.value)
+
+
+def test_agy_fallback_model_retries_on_safety_block(monkeypatch, tmp_path):
+    monkeypatch.setenv("GHOSTRECON_SETTINGS_FILE", str(tmp_path / "settings.json"))
+    monkeypatch.setattr(reasoning.shutil, "which", lambda name: name)
+    monkeypatch.setenv("GHOSTRECON_MODEL", "gemini-4-hydrogen-medium")
+    monkeypatch.setenv("GHOSTRECON_FALLBACK_MODEL", "claude-sonnet-5-5-low")
+    models_seen = []
+
+    def proc(command, **kwargs):
+        m = command[command.index("--model") + 1]
+        models_seen.append(m)
+        if len(models_seen) == 1:
+            stream = json.dumps({
+                "event": "result",
+                "result": {"status": "ERROR", "error": "blocked by content safety filters"},
+            }).encode("utf-8") + b"\n"
+            return subprocess.CompletedProcess(command, 1, stdout=stream, stderr=b"")
+        stream = json.dumps({
+            "event": "result",
+            "result": {"status": "SUCCESS", "response": "fallback ok"},
+        }).encode("utf-8") + b"\n"
+        return subprocess.CompletedProcess(command, 0, stdout=stream, stderr=b"")
+
+    monkeypatch.setattr(reasoning.subprocess, "run", proc)
+    assert reasoning.invoke("agy", {"graph": "masked"}) == "fallback ok"
+    assert models_seen == ["gemini-4-hydrogen-medium", "claude-sonnet-5-5-low"]
+
+
+def test_settings_mask_api_keys_and_tool_selection_filters(monkeypatch, tmp_path):
+    from harness import sweep_tools
+
+    cfg_file = tmp_path / "settings.json"
+    monkeypatch.setenv("GHOSTRECON_SETTINGS_FILE", str(cfg_file))
+    secret = "sk-ant-testkey1234567890"
+    public = reasoning.save_settings({
+        "engine": "anthropic-api",
+        "model": "claude-sonnet-4-5",
+        "fallback_model": "claude-sonnet-5-5-low",
+        "api_keys": {"anthropic-api": secret},
+    })
+    assert public["configured_keys"]["anthropic-api"] is True
+    assert secret not in json.dumps(public)
+    caps = reasoning.engine_capabilities()
+    assert secret not in json.dumps(caps)
+    usable, missing = sweep_tools.available("passive", selected=["ct", "dns_records"])
+    assert set(usable) == {"ct", "dns_records"}
+    assert missing["archive"] == "excluded by operator selection"
 
 
 def test_engine_failure_reports_scrubbed_diagnostic(monkeypatch):

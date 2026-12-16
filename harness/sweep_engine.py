@@ -286,6 +286,8 @@ class SweepConfig:
     mode: str = "passive"
     goal: str = ""
     engine: str = "claude"
+    model: str = ""
+    tools: tuple = ()
     max_rounds: int = DEFAULT_ROUNDS
     max_tool_calls: int = DEFAULT_TOOL_CALLS
     analyze: bool = True
@@ -862,7 +864,7 @@ class Sweep:
         self.run_id = None
         self.round = 0
         self.root_domain = cfg.seed_value if cfg.seed_kind == "domain" else None
-        self.usable, self.missing = sweep_tools.available(cfg.mode)
+        self.usable, self.missing = sweep_tools.available(cfg.mode, selected=cfg.tools or None)
         self.failed_targets = {}  # (tool, message) -> targets it failed on this sweep
         self.transient_streak = {}  # tool -> consecutive rate-limit/connection failures
         self.round_fresh = 0  # evidence records produced by first-time (tool, target) dispatches this round
@@ -890,7 +892,10 @@ class Sweep:
         started = now()
         prompt = json.dumps(payload, ensure_ascii=True)
         try:
-            reply, error = self.invoke(self.cfg.engine, payload), ""
+            if self.cfg.model and self.invoke is reasoning.invoke:
+                reply, error = self.invoke(self.cfg.engine, payload, model=self.cfg.model), ""
+            else:
+                reply, error = self.invoke(self.cfg.engine, payload), ""
         except Exception as caught:
             reply, error = "", self.describe(caught)
         invocation = self.store.record_invocation(

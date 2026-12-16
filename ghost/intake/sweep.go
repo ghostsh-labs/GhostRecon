@@ -2,8 +2,14 @@ package intake
 
 import (
 	"errors"
+	"regexp"
 	"strconv"
 	"strings"
+)
+
+var (
+	modelPattern = regexp.MustCompile(`^[A-Za-z0-9._:/-]{2,80}$`)
+	toolPattern  = regexp.MustCompile(`^[a-z0-9_-]{2,32}$`)
 )
 
 // ErrSweepRunning reports a second start for a case whose sweep is still running.
@@ -18,14 +24,16 @@ const (
 
 // Sweep is a dashboard request to start an autonomous recon sweep in one case.
 type Sweep struct {
-	Seed      string `json:"seed"`
-	Kind      string `json:"kind"`
-	Mode      string `json:"mode"`
-	Engine    string `json:"engine"`
-	Rounds    int    `json:"rounds"`
-	ToolCalls int    `json:"tool_calls"`
-	Analyze   bool   `json:"analyze"`
-	UntilStop bool   `json:"until_stop"`
+	Seed      string   `json:"seed"`
+	Kind      string   `json:"kind"`
+	Mode      string   `json:"mode"`
+	Engine    string   `json:"engine"`
+	Model     string   `json:"model"`
+	Tools     []string `json:"tools"`
+	Rounds    int      `json:"rounds"`
+	ToolCalls int      `json:"tool_calls"`
+	Analyze   bool     `json:"analyze"`
+	UntilStop bool     `json:"until_stop"`
 }
 
 // Args returns the ghostrecon.py "auto" arguments for a valid request. Values are checked
@@ -66,10 +74,36 @@ func (s Sweep) Args() ([]string, error) {
 		"--max-rounds=" + strconv.Itoa(rounds), "--max-tool-calls=" + strconv.Itoa(calls), "--quiet"}
 	if s.Engine != "" {
 		switch s.Engine {
-		case "claude", "codex", "anthropic-api", "gemini-api", "openai-api", "ollama":
+		case "agy", "claude", "codex", "anthropic-api", "gemini-api", "openai-api", "ollama":
 			args = append(args, "--engine="+s.Engine)
 		default:
 			return nil, ErrInvalid
+		}
+	}
+	if model := strings.TrimSpace(s.Model); model != "" {
+		if !modelPattern.MatchString(model) {
+			return nil, ErrInvalid
+		}
+		args = append(args, "--model="+model)
+	}
+	if len(s.Tools) > 0 {
+		if len(s.Tools) > 64 {
+			return nil, ErrInvalid
+		}
+		clean := make([]string, 0, len(s.Tools))
+		seen := map[string]bool{}
+		for _, item := range s.Tools {
+			name := strings.TrimSpace(item)
+			if !toolPattern.MatchString(name) {
+				return nil, ErrInvalid
+			}
+			if !seen[name] {
+				seen[name] = true
+				clean = append(clean, name)
+			}
+		}
+		if len(clean) > 0 {
+			args = append(args, "--tools="+strings.Join(clean, ","))
 		}
 	}
 	if !s.Analyze {

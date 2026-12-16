@@ -219,3 +219,10 @@ def test_scope_commands_edit_case_scope(tmp_path, capsys):
     scope = json.loads((tmp_path / "cases" / "client" / "scope.json").read_text())
     assert scope["allow"] == shown["allow"]
     assert cli("scope", "remove", "nothere.test", "--case", "client") == 1
+
+
+def test_gau_uses_v1_flags_for_debian_getallurls(tmp_path):
+    v1_args, _ = kali_runner.command("gau", "example.test", tmp_path, binary_name="getallurls")
+    v2_args, _ = kali_runner.command("gau", "example.test", tmp_path, binary_name="gau")
+    assert v1_args == ["-subs", "-retries", "3", "example.test"]
+    assert "--blacklist" in v2_args and "--threads" in v2_args

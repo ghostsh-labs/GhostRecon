@@ -655,3 +655,35 @@ dialog::backdrop { background: rgba(5, 8, 13, .8); }
 .scope-form { gap: 6px; }
 .scope-form input { flex: 1; min-width: 180px; font-family: var(--mono); }
 .scope-warning { margin-top: 6px; color: var(--amber); font-size: 12px; }
+
+/* Engine / CLI vs API configuration & What-to-run tool picker */
+#sweep input[name="model"] { width: 195px; font-family: var(--mono); }
+.tool-box, .engine-box { margin-top: 10px; padding: 8px 10px; background: var(--card); border: 1px solid var(--line); border-radius: 5px; }
+.preset-bar { display: flex; flex-wrap: wrap; gap: 6px; margin: 7px 0; }
+.preset-pill { padding: 3px 9px; font-size: 11px; border-radius: 999px; border: 1px solid var(--line); background: var(--void); color: var(--secondary); cursor: pointer; }
+.preset-pill:hover { border-color: var(--blue); color: var(--ink); }
+.preset-pill[data-active="true"] { border-color: var(--blue); color: var(--blue); background: color-mix(in srgb, var(--void), var(--blue) 14%); }
+.config-drawer summary { cursor: pointer; font-size: 12px; color: var(--secondary); list-style-position: inside; user-select: none; }
+.config-drawer summary strong { color: var(--ink); }
+.config-drawer summary small { color: var(--muted); margin-left: 6px; }
+.tool-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.tool-actions button { padding: 3px 8px; font-size: 11px; }
+.tool-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(175px, 1fr)); gap: 6px; margin-top: 6px; }
+.tool-item { display: flex; align-items: center; gap: 6px; padding: 4px 7px; border: 1px solid var(--line); border-radius: 4px; background: var(--void); font: 11px var(--mono); cursor: pointer; }
+.tool-item[data-unavailable="true"] { opacity: .55; }
+.tool-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool-badge { margin-left: auto; font-size: 10px; color: var(--muted); white-space: nowrap; }
+.tool-badge[data-tier="passive"] { color: #86efac; }
+.tool-badge[data-tier="active"] { color: var(--amber); }
+.tool-badge[data-tier="missing"] { color: #fda4af; }
+.engine-badges { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.engine-chip { padding: 2px 8px; border-radius: 4px; border: 1px solid var(--line); font: 11px var(--mono); color: var(--muted); background: var(--void); }
+.engine-chip[data-ready="true"] { border-color: color-mix(in srgb, var(--line), var(--green) 55%); color: #86efac; }
+.engine-settings-form { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 8px 10px; margin-top: 8px; }
+.engine-settings-form label { display: grid; gap: 3px; font-size: 11px; color: var(--secondary); }
+.engine-settings-form input, .engine-settings-form select { width: 100%; font-family: var(--mono); font-size: 12px; }
+.key-state { font: 10px var(--mono); color: var(--muted); margin-left: 4px; }
+.key-state[data-set="true"] { color: #86efac; }
+.engine-settings-actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 4px; }
+#engine-test-status { font: 11px var(--mono); color: #86efac; overflow-wrap: anywhere; }
+#engine-test-status[data-error="true"] { color: #fda4af; }

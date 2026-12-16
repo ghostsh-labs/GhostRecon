@@ -23,6 +23,13 @@ type Backend interface {
 	Triage(context.Context, string, string, bool) (json.RawMessage, error)
 }
 
+// SettingsBackend is optionally implemented by backends that expose live CLI/API capabilities and UI configuration.
+type SettingsBackend interface {
+	Capabilities(context.Context) (json.RawMessage, error)
+	Configure(context.Context, []byte) (json.RawMessage, error)
+	TestEngine(context.Context, string, string) (json.RawMessage, error)
+}
+
 func New(backend Backend, host string) http.Handler {
 	return newHandler(backend, host, nil)
 }
@@ -48,6 +55,49 @@ func newHandler(backend Backend, host string, cases *caseRoutes) http.Handler {
 	if cases != nil {
 		cases.register(mux, host)
 	}
+	mux.HandleFunc("GET /api/capabilities", func(w http.ResponseWriter, r *http.Request) {
+		sb, ok := backend.(SettingsBackend)
+		if !ok {
+			http.Error(w, "Engine capabilities are unavailable.", http.StatusNotFound)
+			return
+		}
+		result, err := sb.Capabilities(r.Context())
+		reply(w, result, err)
+	})
+	mux.HandleFunc("POST /api/settings", func(w http.ResponseWriter, r *http.Request) {
+		sb, ok := backend.(SettingsBackend)
+		if !ok {
+			http.Error(w, "Engine settings are unavailable.", http.StatusNotFound)
+			return
+		}
+		var body map[string]any
+		if !decode(w, r, &body, host) {
+			return
+		}
+		raw, err := json.Marshal(body)
+		if err != nil {
+			reply(w, nil, intake.ErrInvalid)
+			return
+		}
+		result, err := sb.Configure(r.Context(), raw)
+		reply(w, result, err)
+	})
+	mux.HandleFunc("POST /api/engine/test", func(w http.ResponseWriter, r *http.Request) {
+		sb, ok := backend.(SettingsBackend)
+		if !ok {
+			http.Error(w, "Engine test is unavailable.", http.StatusNotFound)
+			return
+		}
+		var input struct {
+			Engine string `json:"engine"`
+			Model  string `json:"model"`
+		}
+		if !decode(w, r, &input, host) {
+			return
+		}
+		result, err := sb.TestEngine(r.Context(), input.Engine, input.Model)
+		reply(w, result, err)
+	})
 	mux.HandleFunc("GET /api/state", func(w http.ResponseWriter, r *http.Request) {
 		if cases != nil {
 			result, err := cases.backend.SnapshotCase(r.Context(), r.URL.Query().Get("case"))

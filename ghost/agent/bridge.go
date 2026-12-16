@@ -160,13 +160,38 @@ func (b Bridge) Ask(ctx context.Context, slug, question string, invocation int64
 		args = append(args, fmt.Sprintf("--invocation=%d", invocation))
 	}
 	if engine != "" {
-		if !slices.Contains([]string{"claude", "codex", "anthropic-api", "gemini-api", "openai-api", "ollama"}, engine) {
+		if !slices.Contains([]string{"agy", "claude", "codex", "anthropic-api", "gemini-api", "openai-api", "ollama"}, engine) {
 			return nil, intake.ErrInvalid
 		}
 		args = append(args, "--engine="+engine)
 	}
 	// The engine CLI/API authenticates from the operator's profile or API env keys, so it inherits the environment.
 	return b.execute(ctx, slug, nil, AskTimeout, true, args...)
+}
+
+// Capabilities reports installed CLIs, configured API engines, available sweep tools, presets, and masked settings.
+func (b Bridge) Capabilities(ctx context.Context) (json.RawMessage, error) {
+	return b.execute(ctx, "", nil, CommandTimeout, true, "capabilities")
+}
+
+// Configure updates local engine/model/API settings (never echoes API keys back) and returns refreshed capabilities.
+func (b Bridge) Configure(ctx context.Context, payload []byte) (json.RawMessage, error) {
+	return b.execute(ctx, "", payload, CommandTimeout, true, "configure")
+}
+
+// TestEngine sends a tiny readiness ping to the selected CLI or API engine.
+func (b Bridge) TestEngine(ctx context.Context, engine, model string) (json.RawMessage, error) {
+	if !slices.Contains([]string{"agy", "claude", "codex", "anthropic-api", "gemini-api", "openai-api", "ollama"}, engine) {
+		return nil, intake.ErrInvalid
+	}
+	args := []string{"test-engine", "--engine=" + engine}
+	if m := strings.TrimSpace(model); m != "" {
+		if len(m) > 80 || strings.ContainsAny(m, " \t\r\n") {
+			return nil, intake.ErrInvalid
+		}
+		args = append(args, "--model="+m)
+	}
+	return b.execute(ctx, "", nil, AskTimeout, true, args...)
 }
 
 // Command returns the interpreter and arguments that run ghostrecon.py for a case. The

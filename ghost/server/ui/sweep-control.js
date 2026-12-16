@@ -13,15 +13,28 @@ function pretty(text) {
 
 // Recon sweep controls, live activity feed (SSE), transcripts and read-only Ask.
 export function bindSweep({form, status, feed, transcripts, inspector, askForm, askScope, answer, api, select, changed}) {
-  const {seed, kind, mode, engine, rounds, analyze, consent} = form.elements;
+  const {seed, kind, mode, provider_kind: providerKind, engine, model, rounds, analyze, consent} = form.elements;
   const start = form.querySelector("[type=submit]");
   const until = form.querySelector("#sweep-until");
   const stop = form.querySelector("#sweep-stop");
   const consentLabel = form.querySelector("#sweep-consent");
+  const modelSuggestions = document.querySelector("#model-suggestions");
+  const toolSummary = document.querySelector("#tool-summary");
+  const toolPresets = document.querySelector("#tool-presets");
+  const toolGrid = document.querySelector("#tool-grid");
+  const engineSummary = document.querySelector("#engine-summary");
+  const engineBadges = document.querySelector("#engine-badges");
+  const engineSettingsForm = document.querySelector("#engine-settings-form");
+  const engineTestBtn = document.querySelector("#engine-test-btn");
+  const engineTestStatus = document.querySelector("#engine-test-status");
   const scopeRules = document.querySelector("#scope-rules");
   const scopeForm = document.querySelector("#scope-form");
   const scopeWarning = document.querySelector("#scope-warning");
   let scope = {allow: [], exclude: []};
+  let caps = null;
+  let selectedTools = new Set();
+  let customToolsActive = false;
+  let activePreset = "full_passive";
   let slug = "";
   let stream;
   let timer;
@@ -36,7 +49,247 @@ export function bindSweep({form, status, feed, transcripts, inspector, askForm, 
     consentLabel.hidden = mode.value !== "active";
     consent.required = mode.value === "active";
     scopeWarning.hidden = mode.value !== "active" || scope.allow.length > 0;
+    updateToolSummary();
   }
+
+  function updateModelSuggestions() {
+    if (!modelSuggestions || !caps) return;
+    const item = (caps.engines || []).find(e => e.id === engine.value);
+    modelSuggestions.replaceChildren();
+    for (const slugName of item?.suggested_models || []) {
+      const opt = document.createElement("option");
+      opt.value = slugName;
+      modelSuggestions.append(opt);
+    }
+  }
+
+  function applyProviderFilter() {
+    if (!providerKind || !caps) return;
+    const wanted = providerKind.value;
+    const enginesList = caps.engines || [];
+    const byId = new Map(enginesList.map(e => [e.id, e]));
+    let firstVisible = "";
+    let firstReady = "";
+    for (const opt of engine.options) {
+      const info = byId.get(opt.value);
+      const show = wanted === "all" || info?.kind === wanted;
+      opt.hidden = !show;
+      opt.disabled = !show;
+      if (show && !firstVisible) firstVisible = opt.value;
+      if (show && info?.available && !firstReady) firstReady = opt.value;
+    }
+    const current = engine.selectedOptions[0];
+    if (!current || current.disabled) {
+      engine.value = firstReady || firstVisible || engine.value;
+    }
+    updateModelSuggestions();
+  }
+
+  function updateToolSummary() {
+    if (!toolSummary || !caps) return;
+    if (!customToolsActive) {
+      const usableCount = (caps.tools || []).filter(t => t.available && (mode.value === "active" || t.tier === "passive")).length;
+      toolSummary.textContent = `All ${usableCount} available ${mode.value} tools`;
+      return;
+    }
+    const names = [...selectedTools];
+    toolSummary.textContent = names.length
+      ? `${names.length} selected (${names.slice(0, 5).join(", ")}${names.length > 5 ? "…" : ""})`
+      : "No tools selected — pick at least one tool or preset";
+  }
+
+  function renderToolGrid() {
+    if (!toolGrid || !caps) return;
+    toolGrid.replaceChildren();
+    for (const tool of caps.tools || []) {
+      const label = document.createElement("label");
+      label.className = "tool-item";
+      label.title = tool.summary;
+      if (!tool.available) label.dataset.unavailable = "true";
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.value = tool.name;
+      box.checked = customToolsActive ? selectedTools.has(tool.name) : (tool.available && (mode.value === "active" || tool.tier === "passive"));
+      box.addEventListener("change", () => {
+        if (!customToolsActive) {
+          selectedTools = new Set([...toolGrid.querySelectorAll("input:checked")].map(i => i.value));
+          customToolsActive = true;
+          activePreset = "";
+          renderPresets();
+        } else if (box.checked) {
+          selectedTools.add(tool.name);
+        } else {
+          selectedTools.delete(tool.name);
+        }
+        updateToolSummary();
+      });
+      const badge = node("small", tool.available ? (tool.builtin ? "built-in" : tool.tier) : tool.reason);
+      badge.className = "tool-badge";
+      badge.dataset.tier = tool.available ? tool.tier : "missing";
+      label.append(box, node("span", tool.name), badge);
+      toolGrid.append(label);
+    }
+    updateToolSummary();
+  }
+
+  function renderPresets() {
+    if (!toolPresets || !caps) return;
+    toolPresets.replaceChildren();
+    for (const [id, preset] of Object.entries(caps.presets || {})) {
+      const btn = node("button", preset.label);
+      btn.type = "button";
+      btn.className = "preset-pill";
+      if (activePreset === id) btn.dataset.active = "true";
+      btn.onclick = () => {
+        activePreset = id;
+        if (preset.mode && mode.value !== preset.mode) {
+          mode.value = preset.mode;
+          updateMode();
+        }
+        if (id === "full_passive") {
+          customToolsActive = false;
+          selectedTools.clear();
+        } else {
+          customToolsActive = true;
+          const availSet = new Set((caps.tools || []).filter(t => t.available).map(t => t.name));
+          selectedTools = new Set((preset.tools || []).filter(name => availSet.has(name)));
+        }
+        renderPresets();
+        renderToolGrid();
+      };
+      toolPresets.append(btn);
+    }
+  }
+
+  function renderCapabilities(data, syncSelection = false) {
+    caps = data;
+    const settings = data.settings || {};
+    const ready = (data.engines || []).filter(e => e.available);
+    if (engineSummary) {
+      const activeEng = settings.engine || engine.value;
+      const parts = [`${ready.length} ready`];
+      if (activeEng) parts.push(`default: ${activeEng}`);
+      if (settings.model) parts.push(`model: ${settings.model}`);
+      if (settings.fallback_model) parts.push(`fallback: ${settings.fallback_model}`);
+      engineSummary.textContent = parts.join(" • ");
+    }
+    if (engineBadges) {
+      engineBadges.replaceChildren();
+      for (const item of data.engines || []) {
+        const chip = node("span", `${item.id} ${item.available ? "✓" : "—"}`);
+        chip.className = "engine-chip";
+        chip.dataset.kind = item.kind;
+        chip.dataset.ready = String(Boolean(item.available));
+        chip.title = `${item.label} (${item.kind.toUpperCase()}): ${item.detail}`;
+        engineBadges.append(chip);
+      }
+    }
+    if (engineSettingsForm) {
+      if (settings.engine) engineSettingsForm.elements.default_engine.value = settings.engine;
+      engineSettingsForm.elements.default_model.value = settings.model || "";
+      engineSettingsForm.elements.fallback_model.value = settings.fallback_model || "";
+      engineSettingsForm.elements.effort.value = settings.effort || "";
+      engineSettingsForm.elements.ollama_url.value = settings.ollama_url || "";
+      const keys = settings.configured_keys || {};
+      for (const engId of ["gemini-api", "anthropic-api", "openai-api"]) {
+        const el = document.querySelector(`#key-state-${engId}`);
+        if (el) {
+          el.textContent = keys[engId] ? "configured ✓" : "not set";
+          el.dataset.set = String(Boolean(keys[engId]));
+        }
+      }
+    }
+    if (syncSelection) {
+      const preferred = settings.engine && (data.engines || []).some(e => e.id === settings.engine)
+        ? settings.engine
+        : (ready[0]?.id || engine.value);
+      if (preferred) engine.value = preferred;
+      if (settings.model && !model.value) model.value = settings.model;
+    }
+    applyProviderFilter();
+    renderPresets();
+    renderToolGrid();
+  }
+
+  async function loadCapabilities(syncSelection = false) {
+    try {
+      renderCapabilities(await api("capabilities"), syncSelection);
+    } catch (error) {
+      if (engineSummary) engineSummary.textContent = "Capabilities unavailable (" + error.message + ")";
+    }
+  }
+
+  providerKind?.addEventListener("change", applyProviderFilter);
+  engine?.addEventListener("change", updateModelSuggestions);
+  document.querySelector("#tools-all")?.addEventListener("click", () => {
+    if (!caps) return;
+    customToolsActive = false;
+    activePreset = mode.value === "active" ? "active_surface" : "full_passive";
+    selectedTools.clear();
+    renderPresets();
+    renderToolGrid();
+  });
+  document.querySelector("#tools-builtin")?.addEventListener("click", () => {
+    if (!caps) return;
+    customToolsActive = true;
+    activePreset = "";
+    selectedTools = new Set((caps.tools || []).filter(t => t.builtin && t.available && (mode.value === "active" || t.tier === "passive")).map(t => t.name));
+    renderPresets();
+    renderToolGrid();
+  });
+  document.querySelector("#tools-clear")?.addEventListener("click", () => {
+    customToolsActive = true;
+    activePreset = "";
+    selectedTools.clear();
+    renderPresets();
+    renderToolGrid();
+  });
+
+  engineSettingsForm?.addEventListener("submit", async event => {
+    event.preventDefault();
+    const f = engineSettingsForm.elements;
+    const payload = {
+      engine: f.default_engine.value,
+      model: f.default_model.value.trim(),
+      fallback_model: f.fallback_model.value.trim(),
+      effort: f.effort.value,
+      ollama_url: f.ollama_url.value.trim(),
+    };
+    const apiKeys = {};
+    if (f.key_gemini.value.trim()) apiKeys["gemini-api"] = f.key_gemini.value.trim();
+    if (f.key_anthropic.value.trim()) apiKeys["anthropic-api"] = f.key_anthropic.value.trim();
+    if (f.key_openai.value.trim()) apiKeys["openai-api"] = f.key_openai.value.trim();
+    if (Object.keys(apiKeys).length) payload.api_keys = apiKeys;
+    engineTestStatus.dataset.error = "false";
+    engineTestStatus.textContent = "Saving settings...";
+    try {
+      const updated = await api("settings", payload);
+      f.key_gemini.value = f.key_anthropic.value = f.key_openai.value = "";
+      renderCapabilities(updated, true);
+      if (payload.model) model.value = payload.model;
+      engineTestStatus.textContent = "Saved.";
+    } catch (error) {
+      engineTestStatus.dataset.error = "true";
+      engineTestStatus.textContent = error.message;
+    }
+  });
+
+  engineTestBtn?.addEventListener("click", async () => {
+    engineTestBtn.disabled = true;
+    engineTestStatus.dataset.error = "false";
+    engineTestStatus.textContent = `Testing ${engine.value}...`;
+    try {
+      const res = await api("engine/test", {engine: engine.value, model: model?.value.trim() || ""});
+      engineTestStatus.textContent = `OK (${res.engine}${res.model ? " / " + res.model : ""}): ${res.reply}`;
+    } catch (error) {
+      engineTestStatus.dataset.error = "true";
+      engineTestStatus.textContent = error.message;
+    } finally {
+      engineTestBtn.disabled = false;
+    }
+  });
+
+  loadCapabilities(true);
 
   function renderScope(data) {
     scope = {allow: data.allow || [], exclude: data.exclude || []};
@@ -172,12 +425,19 @@ export function bindSweep({form, status, feed, transcripts, inspector, askForm, 
 
   async function launch(untilStop) {
     if (!form.reportValidity()) return;
+    if (customToolsActive && selectedTools.size === 0) {
+      status.dataset.state = "failed";
+      status.textContent = "Select at least one tool under 'What to run' (or choose a preset).";
+      return;
+    }
     start.disabled = until.disabled = true;
     status.dataset.state = "running";
     status.textContent = "Starting...";
     try {
       await api(route("sweep"), {seed: seed.value.trim(), kind: kind.value, mode: mode.value,
-        ...(engine?.value && engine.value !== "claude" ? {engine: engine.value} : {}),
+        ...(engine?.value ? {engine: engine.value} : {}),
+        ...(model?.value.trim() ? {model: model.value.trim()} : {}),
+        ...(customToolsActive ? {tools: [...selectedTools]} : {}),
         rounds: Number(rounds.value) || 10, tool_calls: 0, analyze: analyze.checked, until_stop: untilStop});
     } catch (error) {
       status.dataset.state = "failed";
@@ -251,7 +511,7 @@ export function bindSweep({form, status, feed, transcripts, inspector, askForm, 
     answer.dataset.error = "false";
     answer.textContent = "Asking the engine about the recorded transcripts...";
     try {
-      const selectedEngine = engine?.value && engine.value !== "claude" ? {engine: engine.value} : {};
+      const selectedEngine = engine?.value ? {engine: engine.value} : {};
       const result = await api(route("ask"), {question: askForm.elements.question.value, invocation: askInvocation,
         ...selectedEngine});
       answer.textContent = result.answer + (result.cited.length ? `\n\nCited: invocation ${result.cited.join(", ")}` : "");

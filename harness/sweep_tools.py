@@ -154,11 +154,56 @@ TOOLS = {tool.name: tool for tool in (
 )}
 
 
-def available(mode):
-    """Return (usable tools, {name: reason unavailable}) for this machine and mode."""
+TOOL_PRESETS = {
+    "full_passive": {
+        "label": "Full Passive",
+        "mode": "passive",
+        "tools": [name for name, tool in TOOLS.items() if tool.tier == "passive"],
+    },
+    "leak_hunt": {
+        "label": "Leak Hunt",
+        "mode": "passive",
+        "tools": ["github_search", "github_pivot", "github_events", "trufflehog", "huggingface",
+                  "packages", "cloud_recon", "cloud_enum", "urlscan", "archive"],
+    },
+    "subdomains_dns": {
+        "label": "Subdomains & DNS",
+        "mode": "passive",
+        "tools": ["ct", "subfinder", "amass", "dnsx", "dnsx_all", "dns_records", "takeover", "dnstwist"],
+    },
+    "infra_vulns": {
+        "label": "Infra & Vulns",
+        "mode": "passive",
+        "tools": ["ioc", "netblocks", "vulns", "tenant", "archive", "gau", "harvester"],
+    },
+    "active_surface": {
+        "label": "Active Surface",
+        "mode": "active",
+        "tools": ["ct", "subfinder", "dnsx", "dnsx_all", "httpx", "httpx_all", "probe", "probe_all",
+                  "exposures", "verify", "origin", "nmap", "vulns"],
+    },
+}
+
+
+def available(mode, selected=None):
+    """Return (usable tools, {name: reason unavailable}) for this machine, mode, and optional selection."""
+    chosen = None
+    if selected:
+        chosen = []
+        for item in selected:
+            name = str(item).strip()
+            if not name:
+                continue
+            if name not in TOOLS:
+                raise ValueError(f"Unknown sweep tool: {name}")
+            if name not in chosen:
+                chosen.append(name)
+        chosen = set(chosen)
     usable, missing = {}, {}
     for name, tool in TOOLS.items():
-        if tool.tier == "active" and mode != "active":
+        if chosen is not None and name not in chosen:
+            missing[name] = "excluded by operator selection"
+        elif tool.tier == "active" and mode != "active":
             missing[name] = "active tools need --mode active"
         elif tool.needs_env and not os.getenv(tool.needs_env):
             missing[name] = f"set {tool.needs_env}"
@@ -167,3 +212,26 @@ def available(mode):
         else:
             usable[name] = tool
     return usable, missing
+
+
+def catalog():
+    """Describe every sweep tool, its availability on this host, and quick presets."""
+    tools = []
+    for name, tool in TOOLS.items():
+        if tool.needs_env and not os.getenv(tool.needs_env):
+            avail, reason = False, f"set {tool.needs_env}"
+        elif tool.binary and not kali_runner.locate(tool.binary):
+            avail, reason = False, f"{tool.binary} not installed"
+        else:
+            avail, reason = True, "built-in" if not tool.binary else "installed"
+        tools.append({
+            "name": name,
+            "tier": tool.tier,
+            "kinds": list(tool.kinds),
+            "summary": tool.summary,
+            "builtin": not bool(tool.binary),
+            "binary": tool.binary,
+            "available": avail,
+            "reason": reason,
+        })
+    return {"tools": tools, "presets": TOOL_PRESETS}
