@@ -311,8 +311,8 @@ class Counters:
 
 
 @contextmanager
-def exclusive(path):
-    """Hold a non-blocking OS lock so only one sweep runs per case."""
+def exclusive(path, operation="recon sweep"):
+    """Hold a non-blocking OS lock for a case operation."""
     handle = open(path, "a+b")
     try:
         try:
@@ -326,7 +326,7 @@ def exclusive(path):
 
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            raise ValueError("A recon sweep is already running in this case") from None
+            raise ValueError(f"A {operation} is already running in this case") from None
         yield
     finally:
         handle.close()
@@ -1114,13 +1114,20 @@ class Sweep:
                 "that could reveal something new; reply [] again only if none of them could.")
         self.note("planner", "round", f"{'Re-planning' if rejected or nudge else 'Planning'} round {self.round}")
         reply, invocation = self.call_engine("planner", payload)
-        proposed = extract_json(reply, "[")
-        if proposed is None:
-            wrapped = extract_json(reply, "{")
-            proposed = wrapped.get("intents") if isinstance(wrapped, dict) else None
-        if not isinstance(proposed, list):
-            self.note("planner", "warning", "Planner reply contained no JSON intent list", invocation=invocation)
-            return [], assets, []
+        # An unrelated nested array (for example an error's details) is not an empty plan.
+        fenced = re.fullmatch(r"```(?:json)?\s*(.*?)```", reply.strip(), re.DOTALL | re.I)
+        try:
+            proposed = json.loads(fenced.group(1) if fenced else reply)
+        except ValueError:
+            proposed = None
+        if isinstance(proposed, dict):
+            proposed = proposed.get("intents")
+        if not isinstance(proposed, list) or (proposed and not any(
+                isinstance(item, dict) and all(isinstance(item.get(k), str) and item[k].strip()
+                                               for k in ("tool", "target")) for item in proposed)):
+            message = "Invalid planner response. Coverage is incomplete."
+            self.note("planner", "invalid_reply", message, invocation=invocation, error=True)
+            raise EngineError(message)
         budget = self.cfg.max_tool_calls - self.counters.values()["tool_calls"]
         ranked, chosen, refused = [], set(), []
         for idx, item in enumerate(proposed[:MAX_INTENTS * 2]):
@@ -1326,6 +1333,9 @@ class Sweep:
         self.note("analyzer", "round", f"Analyzing {len(shown)} new artifact(s)")
         reply, invocation = self.call_engine("analyzer", payload)
         data = extract_json(reply, "{") or {}
+        if not any(isinstance(data.get(key), list) for key in ("observations", "exposures")):
+            self.note("analyzer", "invalid_reply", "Invalid analysis response", invocation=invocation, error=True)
+            return consumed, 0
         allowed = {row["artifact"] for row in shown}
         observations, exposures, dropped = [], [], 0
         for item in (data.get("observations") or [])[:12] if isinstance(data.get("observations"), list) else []:
@@ -1508,6 +1518,8 @@ class Sweep:
         try:
             reply, invocation = self.call_engine("reviewer", payload)
             judgements = parse_judgements(reply, ids)
+            if len(judgements) < len(ids):
+                self.note("reviewer", "invalid_reply", "Missing or invalid judgements", invocation=invocation, error=True)
         except EngineError as error:
             self.note("reviewer", "warning", f"{error}; the hypotheses wait for the next round", error=True)
             reply, invocation, judgements = "", None, {}
@@ -1570,7 +1582,10 @@ class Sweep:
         except EngineError as error:
             self.note("reviewer", "warning", f"{error}; keeping the exposure(s) as leads to check", error=True)
             return {}, None
-        return parse_reviews(reply, ids), invocation
+        reviews = parse_reviews(reply, ids)
+        if len(reviews) < len(ids):
+            self.note("reviewer", "invalid_reply", "Missing or invalid reviews", invocation=invocation, error=True)
+        return reviews, invocation
 
     # Loop ------------------------------------------------------------------------------
 
@@ -1616,7 +1631,8 @@ class Sweep:
                 self.note("system", "stop", reason)
                 self.store.finish_run(self.run_id, state, reason, **self.counters.values())
                 (cfg.directory / STOP_FILE).unlink(missing_ok=True)
-            return {"run_id": self.run_id, "state": state, "stop_reason": reason, **self.counters.values()}
+            return {"run_id": self.run_id, "state": state, "stop_reason": reason,
+                    "health": self.store.health(self.run_id), **self.counters.values()}
 
     def report_hypotheses(self):
         counts = checks.tally(self.load())

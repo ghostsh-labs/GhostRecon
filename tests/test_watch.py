@@ -12,7 +12,7 @@ import ghostrecon
 from harness import vault, watch
 from harness.collectors import kali_runner
 from harness.recon import Network
-from harness.scope import ip
+from harness.scope import Scope, ip
 from harness.secrets import value_hash
 from harness.state import Investigation
 
@@ -31,6 +31,85 @@ def case(tmp_path, monkeypatch):
 
 def run(case, *args):
     return ghostrecon.main(["--state-dir", str(case), *args])
+
+
+def cycle(case, **options):
+    return watch.run_watch(case, named=False, scope=Scope(case / "scope.json"), **options)
+
+
+@pytest.mark.parametrize("written", ["none", "partial", "all"])
+def test_watch_restarts_interrupted_append_exactly_once(case, monkeypatch, written):
+    monkeypatch.setattr(watch.ct_live, "filter_stream_lines", lambda *a, **kw: (["a.example.test"], [], "fixture"))
+    log = case / watch.ALERTS_FILE
+    log.write_bytes(b'{"previous":true}\n')
+    append = watch.append_alerts
+
+    def interrupt(directory, alerts, offset):
+        if written != "none":
+            append(directory, alerts, offset)
+            if written == "partial":
+                log.write_bytes(log.read_bytes()[:-10])
+        raise OSError("disk error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(watch, "append_alerts", interrupt)
+        with pytest.raises(OSError):
+            cycle(case, ct_stream_lines=[])
+    assert watch.load_watch_state(case)["health"]["storage"] == "pending"
+    result = cycle(case, ct_stream_lines=[])
+    assert result["recovered_alerts"] == result["alerts_count"] == 1
+    assert result["health"]["storage"] == "saved"
+    assert cycle(case, ct_stream_lines=[])["alerts_count"] == 0
+    assert [json.loads(line) for line in log.read_bytes().splitlines()] == [{"previous": True}, *result["alerts"]]
+
+
+@pytest.mark.parametrize("outcome", [False, True, TimeoutError("private endpoint")])
+def test_webhook_result_survives_quiet_cycle(case, monkeypatch, outcome):
+    def send(url, alerts):
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+    monkeypatch.setattr(watch, "send_webhook", send)
+    monkeypatch.setattr(watch.ct_live, "filter_stream_lines", lambda *a, **kw: (["a.example.test"], [], "fixture"))
+    result = cycle(case, ct_stream_lines=[], webhook_url="https://example.test/private")
+    assert result["health"]["storage"] == "saved"
+    assert cycle(case)["health"]["webhook"] == ("delivered" if outcome is True else "failed")
+    assert "private" not in (case / watch.STATE_FILE).read_text()
+
+
+def test_check_failure_preserves_last_success_and_records_skips(case):
+    def fail(cmd):
+        raise TimeoutError("private error text")
+    options = dict(mode="active", reprobe_hosts=["a.example.test", "excluded.example.test"])
+    first = cycle(case, execute_command=lambda cmd: {}, **options)
+    second = cycle(case, execute_command=fail, **options)
+    assert second["health"]["last_success"] == first["health"]["last_success"]
+    assert second["failed_checks"] == 1 and second["auto_dispatches"] == 0
+    assert [row["status"] for row in second["health"]["checks"]] == ["failed", "skipped"]
+    assert "private" not in (case / watch.STATE_FILE).read_text()
+
+
+def test_failed_provider_persists_health_without_moving_cursor(case, monkeypatch):
+    def fail(*a, **kw):
+        raise TimeoutError()
+    monkeypatch.setattr(watch.ct_live, "poll_delta", fail)
+    with pytest.raises(TimeoutError):
+        cycle(case, domains=["example.test"])
+    state = watch.load_watch_state(case)
+    assert state["ct_cursors"] == {}
+    assert state["health"]["checks"][0]["status"] == "failed"
+
+
+def test_each_host_uses_its_own_previous_script_digest(case, monkeypatch):
+    hosts = ["a.example.test", "b.example.test"]
+    state = watch.load_watch_state(case)
+    state["script_digests"] = {h + "/app.js": "old" for h in hosts}
+    watch.save_watch_state(case, state)
+    monkeypatch.setattr(watch, "current_script_digests", lambda db: {h + "/app.js": "new" for h in hosts})
+    options = dict(mode="active", reprobe_hosts=hosts, execute_command=lambda cmd: {})
+    result = cycle(case, **options)
+    assert [row["target"] for row in result["alerts"]] == [h + "/app.js" for h in hosts]
+    assert cycle(case, **options)["alerts_count"] == 0
 
 
 def test_github_events_catches_force_pushed_overwritten_secret_and_newly_public_repo(case, monkeypatch, capsys):

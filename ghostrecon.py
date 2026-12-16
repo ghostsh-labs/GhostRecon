@@ -804,8 +804,6 @@ def run_github_events(args, catalog, slug, named, directory, scope):
 
 
 def run_watch_command(args, catalog, slug, named, directory, scope_path):
-    if args.stop:
-        return watch.request_stop(directory)
     scope = Scope(scope_path)
     domains = [user_seed("domain", item) for item in args.domains]
     for item in domains:
@@ -1674,7 +1672,10 @@ def dispatch(args):
     if args.command == "auto":
         return start_sweep(args, catalog, slug, named, directory, scope_path)
     if args.command == "watch":
-        return run_watch_command(args, catalog, slug, named, directory, scope_path)
+        if args.stop:
+            return watch.request_stop(directory)
+        with sweep_engine.exclusive(directory / "watch.lock", "watcher"):
+            return run_watch_command(args, catalog, slug, named, directory, scope_path)
     if args.command in BATCH_COMMANDS:
         return run_batch(args, catalog, slug, named, directory, scope_path)
     if args.command in FOLLOWUP_COMMANDS:
@@ -1852,6 +1853,8 @@ def main(argv=None):
         sys.stdout.buffer.write((result + "\n").encode("utf-8"))
     else:
         print(json.dumps(result, ensure_ascii=True))
+    if args.command == "auto" and isinstance(result, dict) and result.get("state") == "failed":
+        return 1
     return 0
 
 

@@ -105,6 +105,20 @@ class SweepStore:
         found = self.rows("SELECT * FROM sweep_runs ORDER BY id DESC LIMIT 1")
         return found[0] if found else None
 
+    def health(self, run_id):
+        counts = dict.fromkeys(("completed", "failed", "skipped", "running"), 0)
+        for row in self.rows("SELECT status, count(*) AS n FROM sweep_tool_runs WHERE run_id = ? GROUP BY status",
+                             (run_id,)):
+            counts[row["status"]] = row["n"]
+        counts["invalid_replies"] = self.rows(
+            "SELECT count(*) AS n FROM sweep_activity WHERE run_id = ? AND kind = 'invalid_reply'", (run_id,))[0]["n"]
+        counts["engine_errors"] = self.rows(
+            "SELECT count(*) AS n FROM invocation_records WHERE run_id = ? AND error_text != ''", (run_id,))[0]["n"]
+        state = self.run(run_id)["state"]
+        counts["degraded"] = (state in ("failed", "stopped") or (state != "running" and counts["running"] > 0)
+                              or any(counts[k] for k in ("failed", "skipped", "invalid_replies", "engine_errors")))
+        return counts
+
     # Activity -------------------------------------------------------------------------
 
     def activity(self, run_id, worker, kind, summary, *, round_=0, detail="", tool="", target="",

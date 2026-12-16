@@ -47,6 +47,13 @@ def test_case_canvas_drag_reload_and_overlap_panel(tmp_path):
     store.activity(run_id, "planner", "intent", "ct → example.test: start with certificate transparency",
                    round_=1, tool="ct", target="example.test", invocation=invocation)
     store.activity(run_id, "worker", "evidence", "ct example.test: 1 new artifact(s), 1 recorded", round_=1)
+    store.finish_tool(store.start_tool(run_id, 1, "ct", "example.test"), "completed", 1)
+    from harness.watch import save_watch_state, load_watch_state
+    campaign = state / "cases" / "campaign"
+    saved = load_watch_state(campaign)
+    saved["health"] = {"storage": "saved", "webhook": "failed",
+                       "checks": [{"check": "ct", "target": "example.test", "status": "failed"}]}
+    save_watch_state(campaign, saved)
     store.finish_run(run_id, "completed", "Recon frontier exhausted after 2 round(s): no new valid step.",
                      rounds=2, tool_calls=1, new_artifacts=1, new_exposures=0)
     store.close()
@@ -88,6 +95,12 @@ def test_case_canvas_drag_reload_and_overlap_panel(tmp_path):
                 playwright.expect(sweep_status).to_have_text(re.compile(
                     r"Completed \| round 2/10 \| 1/50 tool calls .*Recon frontier exhausted"))
                 playwright.expect(page.locator("#activity li")).to_have_count(2)
+                playwright.expect(page.locator("#sweep-health")).to_contain_text("1 completed")
+                playwright.expect(page.locator("#watch-health")).to_contain_text("1 failed")
+                playwright.expect(page.locator("#delivery-health")).to_contain_text("Webhook failed")
+                playwright.expect(page.locator("#evidence-health")).to_contain_text("Latest confirmed evidence")
+                page.locator("#watch-checks summary").click()
+                playwright.expect(page.locator("#watch-checks li")).to_contain_text("example.test")
                 assert page.locator('#sweep input[name="seed"]').input_value() == "example.test"
                 assert page.locator("#sweep-stop").is_disabled()
                 page.locator("#transcripts .transcript-item").first.click()
@@ -192,6 +205,8 @@ def test_case_canvas_drag_reload_and_overlap_panel(tmp_path):
                 assert "cdn.example.test" in clipboard and "Overlap:" in clipboard
                 page.locator("#case-select").select_option("client")
                 playwright.expect(page.locator("#case-title")).to_have_text("client")
+                playwright.expect(page.locator("#watch-checks")).to_be_hidden()
+                playwright.expect(page.locator("#evidence-health")).to_contain_text("1 unresolved")
                 assert page.locator("#overlap-count").inner_text() == "1"
                 assert seed.evaluate("(node) => [node.style.left, node.style.top]") == original
                 canvas = page.locator("#graph")

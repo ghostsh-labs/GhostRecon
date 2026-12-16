@@ -77,15 +77,50 @@ def save_watch_state(directory, state):
             os.unlink(temp_name)
 
 
-def append_alerts(directory, alerts):
+def append_alerts(directory, alerts, offset=None):
     if not alerts:
         return
     path = Path(directory) / ALERTS_FILE
     path.parent.mkdir(parents=True, exist_ok=True)
-    lines = "".join(json.dumps(alert, ensure_ascii=True) + "\n" for alert in alerts).encode("ascii")
-    with open(path, "ab") as handle:
-        handle.write(lines)
+    lines = "".join(json.dumps(alert, sort_keys=True, ensure_ascii=True) + "\n" for alert in alerts).encode("ascii")
+    with open(path, "a+b") as handle:
+        written = 0
+        if offset is not None:
+            # A preceding process may have flushed part or all of this batch before it stopped.
+            written = handle.seek(0, os.SEEK_END) - offset
+            if not 0 <= written <= len(lines):
+                raise ValueError("Alert log length changed during recovery")
+            handle.seek(offset)
+            if handle.read(written) != lines[:written]:
+                raise ValueError("Alert log differs from pending batch")
+        handle.write(lines[written:])
         handle.flush()
+        os.fsync(handle.fileno())
+
+
+def flush_alerts(directory, state, webhook_url):
+    """Finish a journaled local append. Never replay an uncertain external delivery."""
+    pending = state.get("pending_alerts")
+    if not pending:
+        return []
+    alerts = pending["alerts"]
+    append_alerts(directory, alerts, pending["offset"])
+    del state["pending_alerts"]
+    health = state["health"]
+    health["storage"] = "saved"
+    health["last_saved_at"] = now()
+    if pending["notify"]:
+        health["webhook"] = "unknown"
+    save_watch_state(directory, state)
+    if pending["notify"] and webhook_url:
+        try:
+            delivered = send_webhook(webhook_url, alerts)
+        except Exception:
+            delivered = False
+        health["webhook"] = "delivered" if delivered else "failed"
+        health["webhook_at"] = now()
+        save_watch_state(directory, state)
+    return alerts
 
 
 def validate_webhook_url(url):
@@ -218,9 +253,46 @@ def run_watch(
     seen_commits = list(state.get("seen_commits", []))
     script_digests = dict(state.get("script_digests", {})) or current_script_digests(db)
 
-    total_alerts = []
+    health = state.setdefault("health", {"storage": "none", "webhook": "none"})
+    # A restart can have a different webhook destination. Recover only the local log.
+    total_alerts = flush_alerts(directory, state, None)
+    recovered = len(total_alerts)
     cycles_run = 0
-    auto_dispatches = []
+    auto_dispatches = 0
+    failures = 0
+
+    def check(name, target, action=None, *, required=False, automatic=False):
+        nonlocal failures, auto_dispatches
+        row = {"check": name, "target": scrub(target), "status": "skipped"}
+        health["checks"].append(row)
+        key = name + " " + row["target"]
+        last = health.setdefault("last_success", {})
+        if action is None:
+            return
+        try:
+            result = action()
+        except Exception:
+            failures += 1
+            row["status"] = "failed"
+            if echo:
+                echo(f"[watch] {key} failed")
+            if required:
+                # Retain committed cursors only. Earlier results in this cycle are not durable yet.
+                saved = load_watch_state(directory)
+                saved["health"] = health
+                save_watch_state(directory, saved)
+                raise
+            return
+        row["status"] = "completed"
+        last[key] = now()
+        if automatic:
+            auto_dispatches += 1
+            return result if isinstance(result, dict) else {}
+        return result
+
+    def dispatch(cmd, host):
+        name = cmd[2] if cmd[0] == "collect" else cmd[0]
+        return check(name, host, lambda: execute_command(cmd), automatic=True)
 
     def stopping():
         return (directory / STOP_FILE).exists()
@@ -229,14 +301,15 @@ def run_watch(
         if stopping():
             break
         cycles_run += 1
+        health["checks"] = []
         cycle_alerts = []
         passive_net = Network(scope, "passive", rate_limiter or (lambda: None))
 
         # 1. Optional CertStream / CT firehose JSONL batch (consumed on first cycle if piped).
         if ct_stream_lines is not None and cycles_run == 1:
-            stream_hosts, lookalikes, stream_sha = ct_live.filter_stream_lines(
+            stream_hosts, lookalikes, stream_sha = check("stream", "stdin", lambda: ct_live.filter_stream_lines(
                 ct_stream_lines, watched_domains=roots, brand_keywords=brands, scope=scope
-            )
+            ), required=True)
             fresh_stream = [host for host in stream_hosts if host not in known_hosts]
             fresh_lookalikes = [host for host in lookalikes if host not in known_lookalikes]
             if (stream_hosts or lookalikes) and record_observation is not None:
@@ -258,9 +331,9 @@ def run_watch(
         fresh_domains = [item["target"] for item in cycle_alerts if item["type"] == "new_subdomain"]
         for root in roots:
             cursor = state["ct_cursors"].get(root)
-            facts, sha256, platform, next_cursor, fresh = ct_live.poll_delta(
+            facts, sha256, platform, next_cursor, fresh = check("ct", root, lambda: ct_live.poll_delta(
                 passive_net, root, after_id=cursor, known_hosts=known_hosts
-            )
+            ), required=True)
             if next_cursor:
                 state["ct_cursors"][root] = next_cursor
             if record_observation is not None and (fresh or not cursor):
@@ -275,9 +348,9 @@ def run_watch(
         # 3. GitHub public events & commit/force-push diff secret scanning.
         for org in watched_orgs:
             etag = state["github_etags"].get(org)
-            observations, new_etag, _, inspected, summary = github_events.collect(
+            observations, new_etag, _, inspected, summary = check("events", org, lambda: github_events.collect(
                 passive_net, org, organization=True, etag=etag, seen_commits=seen_commits
-            )
+            ), required=True)
             if new_etag:
                 state["github_etags"][org] = new_etag
             for sha in inspected:
@@ -316,59 +389,56 @@ def run_watch(
                     continue
                 for cmd in (["collect", "--tool", "dnsx", "--target", host, "--builtin"],
                             ["takeover", "--target", host, "--mode", "passive"]):
-                    try:
-                        execute_command(cmd)
-                        auto_dispatches.append(cmd)
-                    except Exception:
-                        pass
+                    dispatch(cmd, host)
                 if mode == "active" and scope.includes(host):
                     for cmd in (["probe", "--mode", "active", "--target", host],
                                 ["exposures", "--mode", "active", "--target", host]):
-                        try:
-                            res = execute_command(cmd)
-                            auto_dispatches.append(cmd)
-                            if isinstance(res, dict) and res.get("findings"):
-                                cycle_alerts.append({"at": now(), "type": "new_exposure", "source": cmd[0],
-                                                     "target": host, "findings": res["findings"]})
-                        except Exception:
-                            pass
+                        res = dispatch(cmd, host)
+                        if res and res.get("findings"):
+                            cycle_alerts.append({"at": now(), "type": "new_exposure", "source": cmd[0],
+                                                 "target": host, "findings": res["findings"]})
 
-        if mode == "active" and reprobe and execute_command is not None:
+        if reprobe:
             for host in reprobe:
-                if scope.excluded(host) or not scope.includes(host):
+                if mode != "active" or execute_command is None or scope.excluded(host) or not scope.includes(host):
+                    check("probe", host)
                     continue
-                try:
-                    res = execute_command(["probe", "--mode", "active", "--target", host])
-                    auto_dispatches.append(["probe", "--mode", "active", "--target", host])
-                except Exception:
+                res = dispatch(["probe", "--mode", "active", "--target", host], host)
+                if res is None:
                     continue
                 updated_db = Investigation(directory, named=named)
                 latest_scripts = current_script_digests(updated_db)
                 for script_key, new_sha in latest_scripts.items():
-                    if script_key.startswith(host + "/") and script_digests.get(script_key) not in (None, new_sha):
+                    if not script_key.startswith(host + "/"):
+                        continue
+                    if script_digests.get(script_key) not in (None, new_sha):
                         cycle_alerts.append({
                             "at": now(), "type": "changed_js_bundle", "source": "probe",
                             "target": script_key, "previous_sha256": script_digests[script_key],
                             "new_sha256": new_sha,
                             "findings": res.get("findings", []) if isinstance(res, dict) else [],
                         })
-                script_digests.update(latest_scripts)
+                    script_digests[script_key] = new_sha
 
         state["known_hosts"] = sorted(known_hosts)[:5000]
         state["known_lookalikes"] = sorted(known_lookalikes)[:1000]
         state["seen_commits"] = seen_commits[-SEEN_COMMIT_CAP:]
         state["script_digests"] = script_digests
+        if cycle_alerts:
+            log = directory / ALERTS_FILE
+            state["pending_alerts"] = {"alerts": cycle_alerts, "offset": log.stat().st_size if log.exists() else 0,
+                                       "notify": bool(webhook_url)}
+            health["storage"] = "pending"
+            health["webhook"] = "pending" if webhook_url else "disabled"
+            health.pop("webhook_at", None)
         save_watch_state(directory, state)
-        append_alerts(directory, cycle_alerts)
-        if cycle_alerts and webhook_url:
-            try:
-                send_webhook(webhook_url, cycle_alerts)
-            except Exception:
-                pass
+        flush_alerts(directory, state, webhook_url)
         total_alerts.extend(cycle_alerts)
 
         if echo:
             echo(f"[watch cycle {cycles_run}] {len(cycle_alerts)} alert(s) recorded")
+            if cycle_alerts and health["webhook"] == "failed":
+                echo("[watch] Webhook delivery failed. Alerts saved locally.")
             for alert in cycle_alerts:
                 echo(f"  ! {alert['type']}: {scrub(str(alert.get('target') or alert.get('repo') or ''))}")
 
@@ -389,5 +459,8 @@ def run_watch(
         "alerts": total_alerts,
         "known_hosts_count": len(known_hosts),
         "seen_commits_count": len(seen_commits),
-        "auto_dispatches": len(auto_dispatches),
+        "auto_dispatches": auto_dispatches,
+        "failed_checks": failures,
+        "recovered_alerts": recovered,
+        "health": health,
     }

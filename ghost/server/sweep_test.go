@@ -146,6 +146,29 @@ func insertRun(t *testing.T, store *sql.DB, state string, heartbeat time.Time) {
 	}
 }
 
+func TestSweepHealthIsLimitedToLatestRun(t *testing.T) {
+	handler, options := dashboard(t, &caseFixture{}, &sweepFixture{})
+	store := sweepStore(t, options.sweepPath("legacy"))
+	insertRun(t, store, "completed", time.Now().UTC())
+	insertRun(t, store, "completed", time.Now().UTC())
+	_, err := store.Exec(`INSERT INTO sweep_tool_runs(run_id,round,tool,target,status,started_at) VALUES
+		(1,1,'a','example.test','failed',''), (2,1,'b','example.test','completed',''),
+		(2,1,'c','example.test','failed',''), (2,1,'d','example.test','skipped','');
+		INSERT INTO sweep_activity(run_id,at,worker,kind,summary) VALUES (2,'','planner','invalid_reply','bad reply')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var status struct {
+		Run sweepRun `json:"run"`
+	}
+	if err := json.Unmarshal(call(t, handler, "GET", "/api/cases/legacy/sweep", "").Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.Run.Health != (sweepHealth{Completed: 1, Failed: 1, Skipped: 1, InvalidReplies: 1, Degraded: true}) {
+		t.Fatalf("unexpected health: %+v", status.Run.Health)
+	}
+}
+
 func TestSweepStatusStartAndStop(t *testing.T) {
 	sweeps := &sweepFixture{}
 	handler, options := dashboard(t, &caseFixture{}, sweeps)

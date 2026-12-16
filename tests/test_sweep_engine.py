@@ -133,6 +133,27 @@ def unwrap(text):
     return re.sub(r"</?untrusted id=[0-9a-f]+>", "", text)
 
 
+@pytest.mark.parametrize("reply", ["bad reply", '{"error":[]}', '[null]', '{"intents":[{}]}'])
+def test_invalid_planner_reply_cannot_report_completion(case, reply):
+    result = sweep(case, Planner([reply]), Tools(case))
+    assert result["state"] == "failed" and result["tool_calls"] == 0
+    assert result["health"]["invalid_replies"] == 1 and result["health"]["degraded"]
+    assert "incomplete" in result["stop_reason"]
+
+
+def test_cli_invalid_plan_returns_failure_and_summary(case, monkeypatch, capsys):
+    monkeypatch.setattr(reasoning, "invoke", lambda *args: "invalid response")
+    assert ghostrecon.main(["--state-dir", str(case), "auto", "--seed", "example.test", "--quiet"]) == 1
+    assert json.loads(capsys.readouterr().out)["health"]["invalid_replies"] == 1
+
+
+def test_failed_check_marks_sweep_degraded(case):
+    tools = Tools(case, {("ct", "example.test"): ValueError("fixture failure")})
+    result = sweep(case, Planner([[{"tool": "ct", "target": "example.test"}], [], []]), tools)
+    assert result["health"]["failed"] == 1
+    assert result["health"]["degraded"]
+
+
 def test_sweep_chains_discoveries_until_frontier_exhausted(case):
     tools = Tools(case, {("ct", "example.test"): ["api.example.test", "www.example.test"],
                          ("tenant", "www.example.test"): {"host": "www.example.test", "tenant_id": "fixture"}})

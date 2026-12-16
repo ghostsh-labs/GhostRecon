@@ -52,23 +52,34 @@ const heartbeatStale = 30 * time.Second
 var errNoSweep = errors.New("no sweep store")
 
 type sweepRun struct {
-	ID           int64   `json:"id"`
-	StartedAt    string  `json:"started_at"`
-	FinishedAt   *string `json:"finished_at"`
-	HeartbeatAt  string  `json:"heartbeat_at"`
-	State        string  `json:"state"`
-	StopReason   string  `json:"stop_reason"`
-	Mode         string  `json:"mode"`
-	SeedKind     string  `json:"seed_kind"`
-	SeedValue    string  `json:"seed_value"`
-	Goal         string  `json:"goal"`
-	Engine       string  `json:"engine"`
-	MaxRounds    int     `json:"max_rounds"`
-	MaxToolCalls int     `json:"max_tool_calls"`
-	Rounds       int     `json:"rounds"`
-	ToolCalls    int     `json:"tool_calls"`
-	NewArtifacts int     `json:"new_artifacts"`
-	NewExposures int     `json:"new_exposures"`
+	Health       sweepHealth `json:"health"`
+	ID           int64       `json:"id"`
+	StartedAt    string      `json:"started_at"`
+	FinishedAt   *string     `json:"finished_at"`
+	HeartbeatAt  string      `json:"heartbeat_at"`
+	State        string      `json:"state"`
+	StopReason   string      `json:"stop_reason"`
+	Mode         string      `json:"mode"`
+	SeedKind     string      `json:"seed_kind"`
+	SeedValue    string      `json:"seed_value"`
+	Goal         string      `json:"goal"`
+	Engine       string      `json:"engine"`
+	MaxRounds    int         `json:"max_rounds"`
+	MaxToolCalls int         `json:"max_tool_calls"`
+	Rounds       int         `json:"rounds"`
+	ToolCalls    int         `json:"tool_calls"`
+	NewArtifacts int         `json:"new_artifacts"`
+	NewExposures int         `json:"new_exposures"`
+}
+
+type sweepHealth struct {
+	Completed      int  `json:"completed"`
+	Failed         int  `json:"failed"`
+	Skipped        int  `json:"skipped"`
+	Running        int  `json:"running"`
+	InvalidReplies int  `json:"invalid_replies"`
+	EngineErrors   int  `json:"engine_errors"`
+	Degraded       bool `json:"degraded"`
 }
 
 type activityRow struct {
@@ -175,6 +186,19 @@ func latestRun(ctx context.Context, path string) (*sweepRun, error) {
 	if finished.Valid {
 		run.FinishedAt = &finished.String
 	}
+	h := &run.Health
+	err = store.QueryRowContext(ctx, `SELECT
+		count(*) FILTER (WHERE status = 'completed'), count(*) FILTER (WHERE status = 'failed'),
+		count(*) FILTER (WHERE status = 'skipped'), count(*) FILTER (WHERE status = 'running'),
+		(SELECT count(*) FROM sweep_activity WHERE run_id = ? AND kind = 'invalid_reply'),
+		(SELECT count(*) FROM invocation_records WHERE run_id = ? AND error_text != '')
+		FROM sweep_tool_runs WHERE run_id = ?`, run.ID, run.ID, run.ID).
+		Scan(&h.Completed, &h.Failed, &h.Skipped, &h.Running, &h.InvalidReplies, &h.EngineErrors)
+	if err != nil {
+		return nil, err
+	}
+	h.Degraded = run.State == "failed" || run.State == "stopped" || h.Failed+h.Skipped+h.InvalidReplies+h.EngineErrors > 0 ||
+		(run.State != "running" && h.Running > 0)
 	return &run, nil
 }
 

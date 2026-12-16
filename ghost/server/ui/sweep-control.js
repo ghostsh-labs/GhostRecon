@@ -13,6 +13,7 @@ function pretty(text) {
 
 // Recon sweep controls, live activity feed (SSE), transcripts and read-only Ask.
 export function bindSweep({form, status, feed, transcripts, inspector, askForm, askScope, answer, api, select, changed}) {
+  const health = document.querySelector("#sweep-health");
   const {seed, kind, mode, provider_kind: providerKind, engine, model, rounds, analyze, consent} = form.elements;
   const start = form.querySelector("[type=submit]");
   const until = form.querySelector("#sweep-until");
@@ -394,6 +395,15 @@ export function bindSweep({form, status, feed, transcripts, inspector, askForm, 
   function render(state) {
     const run = state.run;
     const active = state.active;
+    const h = run?.health;
+    const partial = state.stale || h?.degraded;
+    health.dataset.error = String(Boolean(partial));
+    health.textContent = h ? [
+      partial ? "Incomplete" : active ? "In progress" : h.completed ? "Finished" : "No checks executed",
+      `${h.completed} completed`, `${h.failed} failed`, `${h.skipped} skipped`,
+      `${h.running} ${active ? "running" : "unfinished"}`, `${h.invalid_replies} invalid AI replies`,
+      `${h.engine_errors} engine errors`
+    ].join(" · ") : run ? "Coverage unavailable" : "No sweep recorded";
     start.disabled = until.disabled = active;
     stop.disabled = !active;
     status.dataset.state = active ? "running" : state.stale ? "failed" : run?.state || "idle";
@@ -409,7 +419,10 @@ export function bindSweep({form, status, feed, transcripts, inspector, askForm, 
       `${run.new_artifacts} new artifacts | ${run.new_exposures} exposure leads`;
     if (active) status.textContent = `Running | ${run.mode} | ${progress}`;
     else if (state.stale) status.textContent = `Interrupted | sweep ${run.id} stopped reporting | ${progress}`;
-    else status.textContent = `${titles[run.state] || run.state} | ${progress} | ${run.stop_reason}`;
+    else if (partial && run.state === "completed") {
+      status.dataset.state = "degraded";
+      status.textContent = `Partial coverage | ${progress} | ${run.stop_reason}`;
+    } else status.textContent = `${titles[run.state] || run.state} | ${progress} | ${run.stop_reason}`;
   }
 
   async function poll() {
@@ -419,7 +432,11 @@ export function bindSweep({form, status, feed, transcripts, inspector, askForm, 
       const state = await api(route("sweep"));
       if (turn === generation) render(state);
     } catch (error) {
-      if (turn === generation) status.textContent = "Sweep status unavailable: " + error.message;
+      if (turn === generation) {
+        status.textContent = "Sweep status unavailable: " + error.message;
+        health.textContent = "Coverage unavailable";
+        health.dataset.error = "true";
+      }
     }
   }
 
@@ -528,6 +545,7 @@ export function bindSweep({form, status, feed, transcripts, inspector, askForm, 
     if (next === slug) return;
     generation++;
     slug = next;
+    health.textContent = "Checking coverage…";
     lastId = 0;
     askInvocation = 0;
     askScope.textContent = "(recent calls)";

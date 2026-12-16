@@ -35,6 +35,7 @@ function scoped(slug, route, body) {
 }
 
 function selectCase(slug) {
+  document.querySelector("#evidence-health").textContent = "Loading evidence…";
   selected = slug;
   watchRuns(slug);
   watchSweep(slug);
@@ -85,6 +86,13 @@ async function refresh() {
     ...cases.map(item => new Option(item.title, item.slug)));
   selector.value = slug;
   const meta = catalog.get(slug);
+  const open = Object.values(state.findings).filter(row => !["false_positive", "remediated"].includes(row.status));
+  const latest = Object.values(state.planner.artifacts).reduce((stamp, row) => {
+    const seen = Date.parse(row.last_seen || row.first_seen);
+    return row.confidence === "confirmed" && seen > stamp ? seen : stamp;
+  }, 0);
+  document.querySelector("#evidence-health").textContent = `${open.length} unresolved · ` +
+    (latest ? "Latest confirmed evidence " + new Date(latest).toLocaleString() : "No confirmed evidence");
   document.querySelector("#case-title").textContent = meta?.title || "Single workspace";
   const badge = document.querySelector("#case-type");
   badge.textContent = names[meta?.case_type] || "SINGLE WORKSPACE";

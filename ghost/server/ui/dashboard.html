@@ -60,6 +60,19 @@
       <p id="run-status" role="status" aria-live="polite">Checking run status...</p>
       <p id="status" role="status" aria-live="polite"></p>
     </section>
+    <section class="panel health-panel" aria-labelledby="health-heading">
+      <h3 id="health-heading">Monitoring health</h3>
+      <div class="health-grid">
+        <div><strong>Latest sweep</strong><p id="sweep-health">Checking coverage…</p></div>
+        <div><strong>Latest watch cycle</strong><p id="watch-health">Checking coverage…</p></div>
+        <div><strong>Last alert batch</strong><p id="delivery-health">Checking delivery…</p></div>
+        <div><strong>Case evidence</strong><p id="evidence-health">Loading evidence…</p></div>
+      </div>
+      <details id="watch-checks" hidden>
+        <summary>Watch checks and last successful times</summary>
+        <ul></ul>
+      </details>
+    </section>
     <section class="panel sweep-panel" aria-labelledby="sweep-heading">
       <header class="sweep-top">
         <h3 id="sweep-heading">Autonomous recon sweep</h3>

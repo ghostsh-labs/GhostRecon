@@ -7,11 +7,44 @@ export function bindWatch({form, status, feed, api, changed}) {
   const {domain, org, mode, interval, auto_sweep, webhook_url} = form.elements;
   const start = form.querySelector("[type=submit]");
   const stop = form.querySelector("#watch-stop");
+  const coverage = document.querySelector("#watch-health");
+  const delivery = document.querySelector("#delivery-health");
+  const details = document.querySelector("#watch-checks");
   let slug = "";
   let generation = 0;
   let timer;
-  let lastCount = 0;
+  let lastUpdate = "";
   const route = path => "cases/" + encodeURIComponent(slug) + "/" + path;
+
+  function renderHealth(health) {
+    const checks = health?.checks || [];
+    const count = status => checks.filter(row => row.status === status).length;
+    const partial = checks.some(row => row.status !== "completed");
+    coverage.dataset.error = String(partial);
+    coverage.textContent = checks.length ? [
+      partial ? "Incomplete" : "Finished", `${count("completed")} completed`,
+      `${count("failed")} failed`, `${count("skipped")} skipped`
+    ].join(" · ") : health ? "No checks recorded this cycle" : "No cycle data";
+    const problem = health?.storage === "pending" || ["failed", "unknown", "pending"].includes(health?.webhook);
+    delivery.dataset.error = String(problem);
+    delivery.textContent = health && health.storage !== "none" ?
+      `Local log ${health.storage} · Webhook ${health.webhook}` +
+      (health.last_saved_at && health.storage === "saved" ? " · " + new Date(health.last_saved_at).toLocaleString() : "") :
+      "No delivery data";
+    const successes = health?.last_success || {};
+    const rows = new Map(Object.keys(successes).map(key => [key, "previous cycle"]));
+    for (const row of checks) rows.set(row.check + " " + row.target, row.status);
+    details.hidden = !rows.size;
+    const list = details.querySelector("ul");
+    list.replaceChildren();
+    for (const [key, outcome] of rows) {
+      const last = successes[key] ? new Date(successes[key]).toLocaleString() : "never";
+      const item = node("li", `${key} · ${outcome} · Last success ${last}`);
+      item.dataset.error = String(["failed", "skipped"].includes(outcome));
+      list.append(item);
+    }
+    return partial || problem;
+  }
 
   function render(data) {
     const active = Boolean(data?.active);
@@ -19,8 +52,10 @@ export function bindWatch({form, status, feed, api, changed}) {
     const state = data?.state && typeof data.state === "object" ? data.state : null;
     start.disabled = active;
     stop.disabled = !active;
-    status.dataset.state = active ? "running" : "idle";
+    const degraded = renderHealth(state?.health);
+    status.dataset.state = degraded ? "failed" : active ? "running" : "idle";
     const summaryParts = [active ? "Watching" : "Idle"];
+    if (degraded) summaryParts.push("Check monitoring health");
     if (state?.known_hosts?.length) summaryParts.push(`${state.known_hosts.length} known host(s)`);
     if (alerts.length) summaryParts.push(`${alerts.length} recent alert(s)`);
     if (state?.updated_at) summaryParts.push(`updated ${String(state.updated_at).slice(11, 19)} UTC`);
@@ -46,8 +81,8 @@ export function bindWatch({form, status, feed, api, changed}) {
         feed.append(item);
       }
     }
-    if (alerts.length > lastCount && lastCount > 0) changed?.();
-    lastCount = alerts.length;
+    if (lastUpdate && state?.updated_at && lastUpdate !== state.updated_at) changed?.();
+    lastUpdate = state?.updated_at || "";
   }
 
   async function poll() {
@@ -57,7 +92,11 @@ export function bindWatch({form, status, feed, api, changed}) {
       const data = await api(route("watch"));
       if (turn === generation) render(data);
     } catch (error) {
-      if (turn === generation) status.textContent = "Watch status unavailable: " + error.message;
+      if (turn === generation) {
+        status.textContent = "Watch status unavailable: " + error.message;
+        renderHealth(null);
+        coverage.textContent = delivery.textContent = "Status unavailable";
+      }
     }
   }
 
@@ -100,7 +139,9 @@ export function bindWatch({form, status, feed, api, changed}) {
     if (next === slug) return;
     generation++;
     slug = next;
-    lastCount = 0;
+    lastUpdate = "";
+    renderHealth(null);
+    feed.replaceChildren();
     clearInterval(timer);
     if (!slug) return;
     poll();

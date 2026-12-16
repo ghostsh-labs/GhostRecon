@@ -590,9 +590,16 @@ dialog::backdrop { background: rgba(5, 8, 13, .8); }
 }
 
 /* Autonomous recon sweep */
-.sweep-panel { padding: 12px 15px; margin-bottom: 14px; border-top: 1px solid color-mix(in srgb, var(--line), var(--blue) 35%); }
+.sweep-panel, .health-panel { padding: 12px 15px; margin-bottom: 14px; border-top: 1px solid color-mix(in srgb, var(--line), var(--blue) 35%); }
+.health-panel h3 { font-size: 14px; }
 .sweep-top { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 16px; margin-bottom: 8px; }
 .sweep-top h3 { font-size: 14px; }
+.health-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 16px; margin-top: 12px; }
+.health-grid strong { font-size: 13px; }
+.health-grid p, .health-panel ul { font: 12px/1.6 var(--mono); color: var(--secondary); overflow-wrap: anywhere; margin: 5px 0; }
+.health-panel summary { cursor: pointer; font-size: 13px; margin-top: 10px; }
+.health-panel ul { max-height: 180px; overflow: auto; }
+.health-panel [data-error="true"], #watch-status[data-state="failed"], #sweep-status[data-state="degraded"] { color: var(--amber); }
 #sweep-status { font: 11px/1.5 var(--mono); color: var(--secondary); overflow-wrap: anywhere; }
 #sweep-status[data-state="running"] { color: var(--blue); }
 #sweep-status[data-state="completed"] { color: #86efac; }

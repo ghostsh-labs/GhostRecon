@@ -67,6 +67,14 @@ Open **`http://127.0.0.1:8787/`** in your browser:
 
 ---
 
+## Monitoring health
+
+The dashboard shows completed, failed, skipped and unfinished checks, AI response errors, the latest confirmed evidence time and unresolved findings for the selected case. Expand the watch details to see the last successful time for each recorded check and asset. Counts describe attempted work. They cannot establish that every asset or potential exposure was checked.
+
+The `auto` JSON summary includes `health.degraded`. A failed run, including an unreadable plan, exits with code 1 and still prints its summary. A completed run can have partial coverage. The `watch` summary reports `failed_checks` across cycles and `health` for the latest cycle.
+
+Alert batches are saved with the watch checkpoint before being appended to `alerts.jsonl`. On restart, the watcher finishes an interrupted append. Keep the log in place while storage is pending. Webhook status describes the last alert batch. A successful HTTP response confirms acceptance by the endpoint. Failed or uncertain deliveries are not automatically resent. Review the local log when delivery is marked failed or unknown.
+
 ## Supported AI Engines
 
 GhostRecon works with both subscription terminal CLIs (zero per-token API fees) and direct API / local models:

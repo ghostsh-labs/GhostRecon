@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS sweep_tool_runs (
     message TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS sweep_tool_runs_key ON sweep_tool_runs(tool, target, status);
+CREATE INDEX IF NOT EXISTS sweep_tool_runs_status ON sweep_tool_runs(run_id, status);
 
 -- Engine transcripts: the exact text sent to the CLI and its reply, credential-masked.
 -- Changing this table needs a matching step in SweepStore.migrate (stores created earlier keep the old CHECK).
