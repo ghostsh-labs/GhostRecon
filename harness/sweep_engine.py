@@ -1114,12 +1114,20 @@ class Sweep:
                 "that could reveal something new; reply [] again only if none of them could.")
         self.note("planner", "round", f"{'Re-planning' if rejected or nudge else 'Planning'} round {self.round}")
         reply, invocation = self.call_engine("planner", payload)
-        # An unrelated nested array (for example an error's details) is not an empty plan.
-        fenced = re.fullmatch(r"```(?:json)?\s*(.*?)```", reply.strip(), re.DOTALL | re.I)
-        try:
-            proposed = json.loads(fenced.group(1) if fenced else reply)
-        except ValueError:
-            proposed = None
+        # An unrelated nested array (for example an error's details) is not an empty plan,
+        # while a single fenced JSON block wrapped in brief model prose is still accepted.
+        proposed = None
+        candidates = [reply.strip()]
+        fenced_blocks = re.findall(r"```(?:json)?\s*(.*?)```", reply, re.DOTALL | re.I)
+        if fenced_blocks:
+            candidates = [*reversed(fenced_blocks), *candidates]
+        for candidate in candidates:
+            try:
+                parsed = json.loads(candidate)
+            except ValueError:
+                continue
+            proposed = parsed
+            break
         if isinstance(proposed, dict):
             proposed = proposed.get("intents")
         if not isinstance(proposed, list) or (proposed and not any(

@@ -154,6 +154,13 @@ def test_failed_check_marks_sweep_degraded(case):
     assert result["health"]["degraded"]
 
 
+def test_planner_accepts_fenced_json_with_brief_prose(case):
+    fenced_reply = 'Next steps:\n```json\n[{"tool": "ct", "target": "example.test", "reason": "ct"}]\n```'
+    tools = Tools(case, {("ct", "example.test"): ["api.example.test"]})
+    result = sweep(case, Planner([fenced_reply, "Done:\n```json\n[]\n```"]), tools)
+    assert result["state"] == "completed" and result["tool_calls"] == 1
+
+
 def test_sweep_chains_discoveries_until_frontier_exhausted(case):
     tools = Tools(case, {("ct", "example.test"): ["api.example.test", "www.example.test"],
                          ("tenant", "www.example.test"): {"host": "www.example.test", "tenant_id": "fixture"}})
