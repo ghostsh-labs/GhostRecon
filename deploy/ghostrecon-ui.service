@@ -1,0 +1,20 @@
+[Unit]
+Description=GhostRecon Loopback OSINT Dashboard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/GhostRecon
+Environment=PATH=%h/.local/bin:%h/.npm-global/bin:%h/go/bin:/usr/local/bin:/usr/bin:/bin
+Environment=GHOSTRECON_PORT=8788
+Environment=GHOSTRECON_PYTHON=python3
+EnvironmentFile=-%h/.config/ghostrecon/env
+ExecStart=/bin/sh -ec 'exec "%h/GhostRecon/ghostrecon-ui" -root "%h/GhostRecon" -python "${GHOSTRECON_PYTHON:-python3}" -port "${GHOSTRECON_PORT:-8788}"'
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

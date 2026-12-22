@@ -1,0 +1,269 @@
+
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GhostRecon</title>
+  <link rel="stylesheet" href="/ui/dashboard.css">
+  <script type="module" src="/ui/workspace.js"></script>
+</head>
+<body>
+  <header class="top">
+    <div class="shell masthead">
+      <div class="identity">
+        <svg class="brand-symbol" width="40" height="40" viewBox="0 0 40 40" fill="none" aria-hidden="true">
+          <circle cx="20" cy="20" r="15" opacity=".35"/>
+          <circle cx="20" cy="20" r="10" opacity=".7"/>
+          <circle cx="20" cy="20" r="4" fill="currentColor" stroke="none"/>
+          <path d="M20 1v8m0 22v8M1 20h8m22 0h8M20 20 32 8"/>
+          <path d="M8 8h5M8 8v5m24 19h-5m5 0v-5" opacity=".55"/>
+        </svg>
+        <h1>GHOST<span>RECON</span></h1>
+        <span id="case-type" class="case-badge">SINGLE WORKSPACE</span>
+      </div>
+      <div class="case-controls">
+        <label for="case-select">Investigation</label>
+        <select id="case-select"><option value="legacy">Single workspace</option></select>
+        <button id="new-case" class="primary" type="button">New case</button>
+      </div>
+    </div>
+  </header>
+  <main class="shell">
+    <section class="case-heading">
+      <div><h2 id="case-title">Single workspace</h2><p id="case-description" hidden></p></div>
+      <div class="heading-actions">
+        <button id="brief-download" type="button">Download Brief</button>
+        <button id="refresh" type="button">Refresh</button>
+      </div>
+    </section>
+    <section id="findings-panel" class="panel findings-panel" aria-labelledby="findings-heading">
+      <header class="panel-top findings-top">
+        <div><h3 id="findings-heading">Findings</h3><p id="findings-summary" role="status" aria-live="polite"></p></div>
+        <button id="findings-copy" class="chromed-button" type="button">Copy summary</button>
+      </header>
+      <div id="severity" class="board" role="group" aria-label="Findings by severity"></div>
+      <p id="check-tally" class="check-tally" hidden></p>
+      <div class="findings-layout">
+        <div id="findings" class="findings-list"></div>
+        <aside id="surface" class="surface" aria-label="Mapped surface"></aside>
+      </div>
+    </section>
+    <section class="panel run-panel" aria-labelledby="run-heading">
+      <h3 id="run-heading">Run a pivot</h3>
+      <form id="run">
+        <label>Mode<select name="mode"><option value="passive">Passive</option><option value="active">Active</option></select></label>
+        <label>Source<select name="source"></select></label>
+        <label>Seed type<select name="kind"></select></label>
+        <label class="seed-input">Seed<input name="seed" required maxlength="253" placeholder="example.org"></label>
+        <label id="record" hidden>DNS record<select name="record"><option>A</option><option>AAAA</option><option>CNAME</option><option>MX</option><option>TXT</option><option>NS</option></select></label>
+        <label id="consent" hidden class="consent"><input type="checkbox" name="consent"> I authorize read-only requests in the configured scope.</label>
+        <button class="primary" type="submit">Run pivot</button>
+      </form>
+      <p id="run-status" role="status" aria-live="polite">Checking run status...</p>
+      <p id="status" role="status" aria-live="polite"></p>
+    </section>
+    <section class="panel health-panel" aria-labelledby="health-heading">
+      <h3 id="health-heading">Assessment health</h3>
+      <div class="health-grid">
+        <div><strong>Latest sweep</strong><p id="sweep-health">Checking coverage…</p></div>
+        <div><strong>Case evidence</strong><p id="evidence-health">Loading evidence…</p></div>
+      </div>
+    </section>
+    <section class="panel sweep-panel" aria-labelledby="sweep-heading">
+      <header class="sweep-top">
+        <h3 id="sweep-heading">Autonomous recon sweep</h3>
+        <p id="sweep-status" role="status" aria-live="polite">Checking sweep status...</p>
+      </header>
+      <form id="sweep">
+        <label class="seed-input">Root asset<input name="seed" required maxlength="253" placeholder="example.org"></label>
+        <label class="goal-input">Goal<input name="goal" maxlength="500" placeholder="Optional campaign objective"></label>
+        <label>Asset type<select name="kind"><option value="domain">Domain</option><option value="ip">IP address</option><option value="github_org">GitHub org</option></select></label>
+        <label>Mode<select name="mode"><option value="passive">Passive</option><option value="active">Active (in-scope only)</option></select></label>
+        <label>Runner<select name="provider_kind"><option value="all">All engines</option><option value="cli">Terminal CLI ($0 API)</option><option value="api">API / Local LLM</option></select></label>
+        <label>Engine<select name="engine">
+          <optgroup label="Terminal CLI (subscription)">
+            <option value="agy">Antigravity CLI (agy)</option>
+            <option value="claude">Claude CLI</option>
+            <option value="codex">Codex CLI</option>
+          </optgroup>
+          <optgroup label="Direct API &amp; Local LLM">
+            <option value="gemini-api">Gemini API</option>
+            <option value="anthropic-api">Anthropic API</option>
+            <option value="openai-api">OpenAI API</option>
+            <option value="ollama">Local Ollama</option>
+          </optgroup>
+        </select></label>
+        <label>Model<input name="model" list="model-suggestions" maxlength="80" placeholder="default"></label>
+        <datalist id="model-suggestions"></datalist>
+        <label>Rounds<input name="rounds" type="number" min="1" max="40" value="10"></label>
+        <label class="consent"><input type="checkbox" name="analyze" checked> Analyst pass</label>
+        <label id="sweep-consent" hidden class="consent"><input type="checkbox" name="consent"> I authorize active requests to targets in this case's scope.</label>
+        <button class="primary" type="submit">Run N rounds</button>
+        <button id="sweep-until" type="button">Run until stop</button>
+        <button id="sweep-resume" type="button" disabled>Resume</button>
+        <button id="sweep-stop" type="button" disabled>Stop</button>
+      </form>
+      <div class="tool-box">
+        <div class="scope-head">
+          <strong>What to run</strong>
+          <small id="tool-summary">All available tools for the selected mode</small>
+        </div>
+        <div id="tool-presets" class="preset-bar" aria-label="Recon presets"></div>
+        <details id="tool-details" class="config-drawer">
+          <summary>Customize individual tools</summary>
+          <div class="tool-actions">
+            <button id="tools-all" type="button">Select all available</button>
+            <button id="tools-builtin" type="button">Built-in only (no Kali required)</button>
+            <button id="tools-clear" type="button">Clear</button>
+          </div>
+          <div id="tool-grid" class="tool-grid"></div>
+        </details>
+      </div>
+      <details id="engine-drawer" class="engine-box config-drawer">
+        <summary><strong>Engine &amp; API setup</strong> <small id="engine-summary">Checking local CLIs and API keys...</small></summary>
+        <div id="engine-badges" class="engine-badges"></div>
+        <form id="engine-settings-form" class="engine-settings-form">
+          <label>Default engine<select name="default_engine">
+            <option value="agy">Antigravity CLI (agy)</option>
+            <option value="claude">Claude CLI</option>
+            <option value="codex">Codex CLI</option>
+            <option value="gemini-api">Gemini API</option>
+            <option value="anthropic-api">Anthropic API</option>
+            <option value="openai-api">OpenAI API</option>
+            <option value="ollama">Local Ollama</option>
+          </select></label>
+          <label>Default model<input name="default_model" maxlength="80" placeholder="e.g. gemini-2.5-pro or gpt-4.1"></label>
+          <label>Fallback model (agy)<input name="fallback_model" maxlength="80" placeholder="e.g. claude-sonnet-4-5"></label>
+          <label>Effort (agy)<select name="effort"><option value="">Default</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">XHigh</option></select></label>
+          <label>Ollama URL<input name="ollama_url" maxlength="200" placeholder="http://127.0.0.1:11434/api/chat"></label>
+          <label>Gemini API key <small id="key-state-gemini-api" class="key-state"></small><input name="key_gemini" type="password" autocomplete="off" placeholder="Leave blank to keep current"></label>
+          <label>Anthropic API key <small id="key-state-anthropic-api" class="key-state"></small><input name="key_anthropic" type="password" autocomplete="off" placeholder="Leave blank to keep current"></label>
+          <label>OpenAI API key <small id="key-state-openai-api" class="key-state"></small><input name="key_openai" type="password" autocomplete="off" placeholder="Leave blank to keep current"></label>
+          <div class="engine-settings-actions">
+            <button class="primary" type="submit">Save settings</button>
+            <button id="engine-test-btn" type="button">Test selected engine</button>
+            <span id="engine-test-status" role="status" aria-live="polite"></span>
+          </div>
+        </form>
+      </details>
+      <div class="scope-box">
+        <div class="scope-head"><strong>Authorized scope</strong><small>Active tools (httpx, probe, nmap) only touch targets listed here.</small></div>
+        <div id="scope-rules" class="scope-rules"></div>
+        <form id="scope-form" class="scope-form">
+          <input name="rule" maxlength="253" placeholder="host, *.domain, IP or CIDR" aria-label="Scope rule">
+          <button type="submit">Authorize</button>
+          <button id="scope-exclude" type="button">Exclude</button>
+          <button id="scope-root" type="button">Authorize root asset + subdomains</button>
+        </form>
+        <p id="scope-warning" class="scope-warning" hidden>Active mode needs authorized targets. Nothing is in this case's scope yet, so the sweep would run passive tools only.</p>
+      </div>
+      <ol id="activity" class="activity" aria-label="Sweep activity"></ol>
+    </section>
+    <details class="panel sweep-panel health-panel" id="optional-watch">
+      <summary>Continuous leak watch <span id="watch-status" role="status" aria-live="polite">Checking watch status...</span></summary>
+      <div class="health-grid">
+        <div><strong>Latest watch cycle</strong><p id="watch-health">Checking coverage…</p></div>
+        <div><strong>Last alert batch</strong><p id="delivery-health">Checking delivery…</p></div>
+      </div>
+      <details id="watch-checks" hidden>
+        <summary>Watch checks and last successful times</summary>
+        <ul></ul>
+      </details>
+      <form id="watch">
+        <label class="seed-input">Domain<input name="domain" maxlength="253" placeholder="example.org"></label>
+        <label class="seed-input">GitHub org<input name="org" maxlength="100" placeholder="acme-corp"></label>
+        <label>Mode<select name="mode"><option value="passive">Passive</option><option value="active">Active (in-scope)</option></select></label>
+        <label>Interval (s)<input name="interval" type="number" min="15" max="3600" value="60"></label>
+        <label class="seed-input">Webhook URL<input name="webhook_url" maxlength="500" placeholder="https://hooks.slack.com/... (optional)"></label>
+        <label class="consent"><input type="checkbox" name="auto_sweep" checked> Auto-sweep new subdomains</label>
+        <button class="primary" type="submit">Start watch</button>
+        <button id="watch-stop" type="button" disabled>Stop watch</button>
+      </form>
+      <ol id="watch-alerts" class="activity" aria-label="Watch alerts"></ol>
+    </details>
+    <div class="columns" id="canvas-workspace">
+      <section class="panel graph-panel" aria-labelledby="graph-heading">
+        <header class="panel-top">
+          <div><h3 id="graph-heading">Intelligence graph</h3><p id="graph-summary"></p></div>
+          <button id="canvas-fullscreen" class="chromed-button" type="button" aria-pressed="false">Full Screen</button>
+        </header>
+        <div class="graph-stage">
+          <div id="graph" class="graph" aria-label="Investigation flow canvas"></div>
+          <div id="canvas-hud" class="canvas-hud" aria-label="Canvas controls">
+            <div class="canvas-filter-row">
+              <label class="canvas-search">
+                <span class="sr-only">Search nodes</span>
+                <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><circle cx="8.5" cy="8.5" r="4.75"/><path d="m12 12 4 4"/></svg>
+                <input id="graph-search" type="search" placeholder="Search nodes">
+              </label>
+              <div id="graph-kind" class="filter-pills" role="group" aria-label="Filter node kinds">
+                <button type="button" data-filter="" aria-pressed="true">All</button>
+                <button type="button" data-filter="CONFIRMED" aria-pressed="false">Confirmed</button>
+                <button type="button" data-filter="INFERRED" aria-pressed="false">Inferred</button>
+                <button type="button" data-filter="EXPOSURE" aria-pressed="false">Exposures</button>
+                <button type="button" data-filter="OVERLAP" aria-pressed="false">Overlaps</button>
+                <button type="button" data-filter="NEW" aria-pressed="false">New</button>
+              </div>
+            </div>
+            <div class="canvas-actions">
+              <button id="reset-layout" type="button">Auto-Layout</button>
+              <button id="fit" type="button">Fit</button>
+              <div class="zoom-controls" role="group" aria-label="Zoom controls">
+                <button id="zoom-out" type="button" aria-label="Zoom out">−</button>
+                <output id="graph-zoom" aria-label="Zoom level">100%</output>
+                <button id="zoom-in" type="button" aria-label="Zoom in">+</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <footer class="graph-footer"><span>Drag to move nodes or pan · Scroll to zoom</span></footer>
+      </section>
+      <aside class="sidebar">
+        <section class="panel side-panel" aria-labelledby="inspector-heading"><header class="side-header"><h3 id="inspector-heading">Evidence inspector</h3></header><div id="inspector" class="inspector"></div></section>
+        <section class="panel side-panel" aria-labelledby="transcript-heading">
+          <header class="side-header"><h3 id="transcript-heading">Reasoning transcripts</h3></header>
+          <div>
+            <div id="transcripts"><p>No sweep transcripts yet.</p></div>
+            <form id="ask" class="ask-form">
+              <label>Ask about reasoning <span id="ask-scope">(recent calls)</span><textarea name="question" rows="2" maxlength="2000" required placeholder="Why did the planner skip the API hosts?"></textarea></label>
+              <button type="submit">Ask</button>
+            </form>
+            <p id="ask-answer" class="ask-answer" role="status" aria-live="polite"></p>
+          </div>
+        </section>
+        <section class="panel side-panel" aria-labelledby="overlap-heading"><header class="side-header"><h3 id="overlap-heading">Overlaps / Correlations</h3><span id="overlap-count" class="counter">0</span></header><div id="overlaps"></div></section>
+        <details id="chains-panel" class="panel side-panel side-details">
+          <summary class="side-header"><h3 id="chains-heading">Exposure Chains</h3><span id="chains-count" class="counter">0</span></summary>
+          <div class="side-body">
+            <div id="chains-fix" class="chains-fix" hidden></div>
+            <div id="chains-list"><p>No compound exposure chains yet.</p></div>
+          </div>
+        </details>
+        <details id="audit-panel" class="panel side-panel side-details">
+          <summary class="side-header"><h3 id="audit-heading">Coverage Audit</h3><span id="audit-score" class="counter">--%</span></summary>
+          <div class="side-body">
+            <div class="audit-actions">
+              <button id="audit-refresh" type="button">Refresh Audit</button>
+              <button id="audit-llm" type="button">LLM Audit</button>
+            </div>
+            <div id="audit-body"><p>Loading coverage audit…</p></div>
+          </div>
+        </details>
+      </aside>
+    </div>
+  </main>
+  <dialog id="case-dialog">
+    <form id="case-create" class="case-form">
+      <h2>New investigation</h2>
+      <label>Case slug<input name="slug" required maxlength="48" pattern="[a-z0-9](?:[a-z0-9\-]{0,46}[a-z0-9])?" placeholder="operation-lighthouse"></label>
+      <label>Case type<select name="case_type"><option value="cti-campaign">CTI campaign</option><option value="client-surface">Client surface</option></select></label>
+      <label>Title<input name="title" maxlength="120"></label>
+      <label>Description<textarea name="description" maxlength="2000" rows="3"></textarea></label>
+      <label>Tags<input name="tags" maxlength="240" placeholder="Comma-separated tags"></label>
+      <p id="case-error" role="status"></p>
+      <div class="toolbar"><button id="case-cancel" type="button">Cancel</button><button class="primary" type="submit">Create case</button></div>
+    </form>
+  </dialog>
+</body>
+</html>
